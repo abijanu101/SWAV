@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>SWAV.Host</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SWAV.Core\SWAV.Core.csproj" />
+    <ProjectReference Include="..\SWAV.Generator\SWAV.Generator.csproj" />
+  </ItemGroup>
+
+</Project>

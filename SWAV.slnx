@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SWAV.Core/SWAV.Core.csproj" />
+    <Project Path="src/SWAV.Generator/SWAV.Generator.csproj" />
+    <Project Path="src/SWAV.Host/SWAV.Host.csproj" />
+    <Project Path="src/SWAV.Runtime/SWAV.Runtime.csproj" />
+  </Folder>
+</Solution>

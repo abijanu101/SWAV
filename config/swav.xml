@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Swav>
+  <!-- Relative paths resolve against this file's directory. -->
+  <Paths>
+    <Data>../data</Data>
+  </Paths>
+</Swav>
