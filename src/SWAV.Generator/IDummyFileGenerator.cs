@@ -1,6 +1,7 @@
 namespace SWAV.Generator;
 
-/// <summary>Produces plausible-looking user documents of one file type for positive samples to target.</summary>
+// Makes the decoy documents that file-touching positives (ransomware, injector) operate on, so no real data
+// is ever at risk. One implementation per file type.
 public interface IDummyFileGenerator
 {
     string Extension { get; }

@@ -2,14 +2,17 @@ using SWAV.Core.Models;
 
 namespace SWAV.Generator;
 
-/// <summary>Produces one category of labelled samples for the evaluation corpus.</summary>
+// One sample-generation technique (simple benign program, PowerShell spawner, EICAR carrier, packer, ...).
+// GeneratorService runs these, asking each for a requested number of samples. Generators are standalone: they
+// build their artifacts from scratch rather than reading earlier samples, so order is not significant.
 public interface ISampleGenerator
 {
     string Name { get; }
+    SampleCategory Category { get; }
 
-    /// <summary>
-    /// Generates samples into <paramref name="outputDirectory"/>. <paramref name="corpus"/> holds the samples produced
-    /// by earlier generators, for categories derived from them (e.g. EICAR appended to negatives, packed positives).
-    /// </summary>
-    Task<IReadOnlyList<Sample>> GenerateAsync(IReadOnlyList<Sample> corpus, string outputDirectory, CancellationToken cancellationToken = default);
+    // Produce up to count samples into outputDirectory. A generator may return fewer if it cannot make that many.
+    Task<IReadOnlyList<Sample>> GenerateAsync(
+        string outputDirectory,
+        int count,
+        CancellationToken cancellationToken = default);
 }

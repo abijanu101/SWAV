@@ -1,0 +1,202 @@
+[
+  {
+    "path": "samples/negative/benign_01.exe",
+    "malicious": false,
+    "generator": "SimpleBenign"
+  },
+  {
+    "path": "samples/negative/benign_02.exe",
+    "malicious": false,
+    "generator": "SimpleBenign"
+  },
+  {
+    "path": "samples/negative/benign_03.exe",
+    "malicious": false,
+    "generator": "SimpleBenign"
+  },
+  {
+    "path": "samples/negative/benign_04.exe",
+    "malicious": false,
+    "generator": "SimpleBenign"
+  },
+  {
+    "path": "samples/negative/benign_05.exe",
+    "malicious": false,
+    "generator": "SimpleBenign"
+  },
+  {
+    "path": "samples/negative/ps_spawn_01.exe",
+    "malicious": false,
+    "generator": "PowerShellSpawner"
+  },
+  {
+    "path": "samples/negative/ps_spawn_02.exe",
+    "malicious": false,
+    "generator": "PowerShellSpawner"
+  },
+  {
+    "path": "samples/negative/ps_spawn_03.exe",
+    "malicious": false,
+    "generator": "PowerShellSpawner"
+  },
+  {
+    "path": "samples/negative/ps_spawn_04.exe",
+    "malicious": false,
+    "generator": "PowerShellSpawner"
+  },
+  {
+    "path": "samples/negative/ps_spawn_05.exe",
+    "malicious": false,
+    "generator": "PowerShellSpawner"
+  },
+  {
+    "path": "samples/negative/churn_01.exe",
+    "malicious": false,
+    "generator": "FileChurn"
+  },
+  {
+    "path": "samples/negative/churn_02.exe",
+    "malicious": false,
+    "generator": "FileChurn"
+  },
+  {
+    "path": "samples/negative/churn_03.exe",
+    "malicious": false,
+    "generator": "FileChurn"
+  },
+  {
+    "path": "samples/negative/churn_04.exe",
+    "malicious": false,
+    "generator": "FileChurn"
+  },
+  {
+    "path": "samples/negative/churn_05.exe",
+    "malicious": false,
+    "generator": "FileChurn"
+  },
+  {
+    "path": "samples/negative/beacon_01.exe",
+    "malicious": false,
+    "generator": "LoopbackBeacon"
+  },
+  {
+    "path": "samples/negative/beacon_02.exe",
+    "malicious": false,
+    "generator": "LoopbackBeacon"
+  },
+  {
+    "path": "samples/negative/beacon_03.exe",
+    "malicious": false,
+    "generator": "LoopbackBeacon"
+  },
+  {
+    "path": "samples/negative/beacon_04.exe",
+    "malicious": false,
+    "generator": "LoopbackBeacon"
+  },
+  {
+    "path": "samples/negative/beacon_05.exe",
+    "malicious": false,
+    "generator": "LoopbackBeacon"
+  },
+  {
+    "path": "samples/positive/eicar_01.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/eicar_02.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/eicar_03.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/eicar_04.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/eicar_05.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/eicar_06.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/eicar_07.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/eicar_08.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/eicar_09.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/eicar_10.exe",
+    "malicious": true,
+    "generator": "EicarCarrier"
+  },
+  {
+    "path": "samples/positive/packed_01.bin",
+    "malicious": true,
+    "generator": "Packer"
+  },
+  {
+    "path": "samples/positive/packed_02.bin",
+    "malicious": true,
+    "generator": "Packer"
+  },
+  {
+    "path": "samples/positive/packed_03.bin",
+    "malicious": true,
+    "generator": "Packer"
+  },
+  {
+    "path": "samples/positive/packed_04.bin",
+    "malicious": true,
+    "generator": "Packer"
+  },
+  {
+    "path": "samples/positive/packed_05.bin",
+    "malicious": true,
+    "generator": "Packer"
+  },
+  {
+    "path": "samples/positive/packed_06.bin",
+    "malicious": true,
+    "generator": "Packer"
+  },
+  {
+    "path": "samples/positive/packed_07.bin",
+    "malicious": true,
+    "generator": "Packer"
+  },
+  {
+    "path": "samples/positive/packed_08.bin",
+    "malicious": true,
+    "generator": "Packer"
+  },
+  {
+    "path": "samples/positive/packed_09.bin",
+    "malicious": true,
+    "generator": "Packer"
+  },
+  {
+    "path": "samples/positive/packed_10.bin",
+    "malicious": true,
+    "generator": "Packer"
+  }
+]

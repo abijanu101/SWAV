@@ -5,4 +5,7 @@
     <Project Path="src/SWAV.Host/SWAV.Host.csproj" />
     <Project Path="src/SWAV.Runtime/SWAV.Runtime.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SWAV.Generator.Tests/SWAV.Generator.Tests.csproj" />
+  </Folder>
 </Solution>
