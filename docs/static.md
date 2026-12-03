@@ -22,7 +22,7 @@ A detector reports a `DetectorVerdict(Detector, Kind, Score)` of one of two kind
 - **Probabilistic scores accumulate as log-odds** (`RiskScore`): the running score starts at `logit(basePrior)`, each soft signal adds its log-likelihood ratio `logit(p) − logit(basePrior)`, and the stage reports `sigmoid(score)` as `ScanResult.Score`. **The static stage never denies on soft evidence** — that probability is the *prior the dynamic stage starts from*, and the early-exit threshold lives there.
 - Absent a definitive match the static verdict is therefore always `Verdict.Allow` — meaning "not conclusively blocked; carried forward as a prior," **not** "cleared."
 
-The definitive deny is a **set union** (denied iff any definitive detector matches), so their order never changes the verdict or the metrics — only runtime work and which detector is credited. They are ordered **cheapest/highest-hit first** — **Signature** (O(1) hash lookup) → **YARA** (bounded single-pass scan, the highest hit rate here) → **ssdeep** (comparison cost grows with the fuzzy DB, lowest hit rate) — so a cheap, likely match early-exits before the pricier detectors run. The probabilistic EMBER is last (it never short-circuits anyway). This soft-tier placement is the key design choice: a packer that evades the definitive tier no longer gets *convicted* by EMBER's entropy — it gets a *suspicion score* that only a behavioural observation can confirm or clear. See §4 for why that matters.
+The definitive deny is a **set union** (denied iff any definitive detector matches), so their order never changes the final verdict or the scan metrics — only runtime work and which detector is credited. They run **Signature → ssdeep → YARA**: cheapest first (Signature is an O(1) hash lookup), then ssdeep **before** YARA on purpose. The ordering is metric-neutral for the scan, but the staircase measures each cumulative prefix, so putting fuzzy hashing ahead of YARA credits it with the near-duplicates it genuinely catches (the EICAR-carrier reference + mild variants) instead of YARA's broader substring match absorbing them first (see `docs/results.md`). The probabilistic EMBER is last (it never short-circuits anyway). This soft-tier placement is the key design choice: a packer that evades the definitive tier no longer gets *convicted* by EMBER's entropy — it gets a *suspicion score* that only a behavioural observation can confirm or clear. See §4 for why that matters.
 
 > **Why log-odds?** It makes EMBER's probability the literal starting point and every later (weaker) dynamic signal a tunable additive nudge, with one threshold applied at the end. A signal equal to the prior moves nothing; strong evidence moves a lot; nothing saturates at 0/1. See `RiskScore`.
 
@@ -30,11 +30,12 @@ The definitive deny is a **set union** (denied iff any definitive detector match
 
 ### SignatureDetector — `SignatureDetector(signatureDatabasePath)`
 Computes the sample's **SHA-256** and checks membership in a database of known-malicious hashes. Exact by design, so it is brittle to any byte change (repack, appended byte) — which is exactly what the fuzzy and ML detectors cover. `SignatureDetector.ComputeHash(path)` builds DB entries. A missing database ⇒ nothing matches (benign).
-- **DB:** `data/signatures/hashes.txt` — one lower-case SHA-256 hex per line; blank lines and `#` comments ignored. Populated from **real public threat intel**: 10,000 SHA-256 from the MalwareBazaar full export (mirrored on [GitHub](https://github.com/fudong-huang/hash-based-malware-family-clustering)). Downloaded, so git-ignored. Our synthetic corpus matches none of it by design — see `docs/results.md`.
+- **DB:** `data/signatures/hashes.txt` — one lower-case SHA-256 hex per line; blank lines and `#` comments ignored. Populated from **real public threat intel**: 10,000 SHA-256 from the MalwareBazaar full export (mirrored on [GitHub](https://github.com/fudong-huang/hash-based-malware-family-clustering)). Downloaded, so git-ignored. The `scan`/`staircase` commands also **seed the canonical EICAR SHA-256** (`275a021b…`) — the one hash our synthetic corpus shares with real AV DBs — so the exact detector catches canonical EICAR files but misses their whitespace variants. See `docs/results.md`.
 
 ### SsdeepDetector — `SsdeepDetector(fuzzyDatabasePath, similarityThreshold = 70)`
-Computes the sample's **ssdeep** (context-triggered piecewise hash, via the managed **SSDEEP.NET** package) and compares it against a database of known-malicious fuzzy hashes, scoring 0–100; a score `>= similarityThreshold` is a hit. Catches *near*-duplicates (lightly mutated variants) that the exact signature misses. `SsdeepDetector.ComputeHash(path)` builds DB entries.
-- **DB:** `data/signatures/fuzzy.txt` — one ssdeep hash per line; `#` comments ignored. Currently empty: a public SHA-256+ssdeep dump is only offered by MalwareBazaar, which since 21 Oct 2026 needs a free Auth-Key (`auth.abuse.ch`). With a key it can be filled from the same export; it does not change this corpus's results.
+Computes the sample's **ssdeep** (context-triggered piecewise hash, via the managed **SSDEEP.NET** package) and compares it against a database of known-malicious fuzzy hashes, scoring 0–100; a score `>= similarityThreshold` is a hit. It catches *near*-duplicates (lightly mutated variants) that the exact signature misses — in the staircase, the EICAR-carrier reference + its mild variants. `SsdeepDetector.ComputeHash(path)` builds DB entries.
+- **Measured limitation (important):** ssdeep is a *whole-file, size-gated* signal and **intentionally caps its score at the floor block size**, so it is unreliable on small inputs: the raw 68–72 B EICAR variants score only **18/100** despite near-identical hashes, below the 70 threshold, so ssdeep catches **none** of them. That is exactly why the corpus embeds EICAR in ~3 KB carriers (`EicarCarrierGenerator`) — above the floor, ssdeep works and catches the mild carriers, while the heavy ones diverge and fall to YARA. See *Appendix: ssdeep's small-input cap* in `docs/results.md`.
+- **DB:** `data/signatures/fuzzy.txt` — one ssdeep hash per line; `#` comments ignored. Seeded with the **carrier reference** ssdeep (what fires) plus the canonical-EICAR ssdeep (which scores too low to fire). A broader public SHA-256+ssdeep dump is only offered by MalwareBazaar, which since 21 Oct 2026 needs a free Auth-Key (`auth.abuse.ch`); filling it from that export would not change this corpus's results (no synthetic sample resembles real malware).
 
 ### YaraDetector — `YaraDetector(rulesPath)`
 Real **libyara** pattern matching via the **dnYara** package (native engine from `dnYara.NativePack`). Compiles a `.yar` ruleset once at construction, then scans each sample's bytes; any matching rule ⇒ malicious. Missing ruleset ⇒ benign.
@@ -93,24 +94,25 @@ Interim commands on `SWAV.Host` (until `ServiceFactory`/`SwavHost` wire this fro
 | `… -- scan` | build all four detectors (inputs from `data/`), scan `data/generated/manifest.json`, print the definitive confusion matrix + the deferred EMBER priors |
 | `… -- staircase` | run the cumulative detector configs (signature → +ssdeep → +YARA → +EMBER decider → +EMBER scorer) and print the FPR/FNR matrix — see `docs/results.md` |
 
-End-to-end `scan` over the generated corpus (40 samples, default `basePrior = 0.5`, no signature/fuzzy DB populated):
+End-to-end `scan` over the generated corpus (40 samples, default `basePrior = 0.5`, `data/` excluded from Defender so the EICAR files survive):
 
 ```
 Static (definitive) verdict — Deny only on a signature/ssdeep/YARA match; soft EMBER prior deferred:
-  TP=14 TN=20 FP=0 FN=6   accuracy = 0.850
+  TP=15 TN=20 FP=0 FN=5   accuracy = 0.875
+  FPR = 0.000   FNR = 0.250
   (FN here = evasive malware not conclusively blocked — carried forward as a prior, not cleared)
-  definitive hits: YARA=14
+  definitive hits: Signature=1, YARA=11, ssdeep=3
 EMBER prior handed to the dynamic stage (floor 0.50):
-  malicious deferred: 6 elevated (mean prior 0.89)  of 6
+  malicious deferred: 5 elevated (mean prior 0.88)  of 5
   benign    deferred: 4 elevated (mean prior 0.91)  of 20
   (malicious & benign priors overlap ⇒ the static stage cannot separate them; dynamic must)
 ```
 
-The positives split three ways (7 EICAR carriers + 7 `SWAVPK01` packed containers + 6 self-extracting packers); the 20 negatives include 4 **inert packers**.
+The positives include raw EICAR files, the **EICAR carriers** (EICAR embedded in a ~3 KB body — reference + mild + heavy variants), the `SWAVPK01` packed containers, and the self-extracting packers; the 20 negatives include 4 **inert packers**. *(Counts come from the auto-split corpus and are a work in progress — see the note in `docs/results.md`.)*
 
-- **Definitive: YARA = 14** — the 7 EICAR carriers (EICAR rule) and the 7 packed `.bin` containers (the `SWAVPK01` magic rule). Each is conclusively blocked the moment YARA runs. These are the only hard convictions.
-- **FN = 6, FP = 0** — the 6 `sxpacked_*` self-extracting packers carry no EICAR string and no container magic, so the definitive tier misses them. They are **not convicted** (that is why FP stays 0 even though the 4 inert packers look identical) — they are *deferred* with a prior, not cleared.
-- **The deferred priors are the whole point.** EMBER puts the 6 malicious packers at mean prior **0.89** and the 4 benign inert packers at mean prior **0.91** — the benign ones actually score *higher*. The distributions **completely overlap**, because on disk the two are twins (same `Packing` container; see `docs/generator.md`). Byte statistics see "packed", not "packed-and-executed".
+- **Definitive: Signature = 1, ssdeep = 3, YARA = 11** — the escalation in miniature. Signature catches only the one canonical EICAR whose hash is seeded. ssdeep, seeded with the ~3 KB **carrier reference**, then adds the reference + its 2 mild variants — near-duplicates the exact hash missed (**+3**). YARA finally matches the EICAR string everywhere it appears — the heavy carriers, the raw whitespace variants, and the `SWAVPK01` containers (**+11**). 15 hard convictions total. (See the staircase in `docs/results.md` for the full exact → fuzzy → content breakdown.)
+- **FN = 5, FP = 0** — the self-extracting packers carry no EICAR string and no container magic, so the definitive tier misses them. They are **not convicted** (that is why FP stays 0 even though the 4 inert packers look identical) — they are *deferred* with a prior, not cleared.
+- **The deferred priors are the whole point.** EMBER puts the 5 malicious packers at mean prior **0.88** and the 4 benign inert packers at mean prior **0.91** — the benign ones actually score *higher*. The distributions **completely overlap**, because on disk the two are twins (same `Packing` container; see `docs/generator.md`). Byte statistics see "packed", not "packed-and-executed".
 
 **What this shows.** Making EMBER a soft prior rather than a hard verdict turns the earlier 4 false positives into an honest *"suspicious, can't tell"* signal:
 
@@ -143,7 +145,7 @@ The detectors read their inputs from `data/signatures/` and `data/EMBER/`; the c
 - **NuGet (on `SWAV.Core`):** `SSDEEP.NET` (managed ssdeep), `dnYara` + `dnYara.NativePack` (native libyara), `Microsoft.ML` + `Microsoft.ML.LightGbm`.
 - **MSB3246 build warning** ("PE image does not have metadata") refers to the native `libyara.dll` from `dnYara.NativePack` — it is native, not managed; the warning is benign.
 - **ML.NET needs a JIT host.** ML.NET uses `Reflection.Emit`, which is disabled in file-based apps (`dotnet run file.cs`) — they fail with "Dynamic code generation is not supported". Run EMBER code through the `SWAV.Host` exe or the test host, not a loose-script harness. A trimmed/AOT publish would also break it (and the reflection-based manifest JSON); both would need source-generated alternatives.
-- **Defender.** The YARA ruleset and EICAR samples contain the real EICAR string, and the EMBER subset is large — keep everything under `data/` (git-ignored) and exclude that tree from Defender before a real run.
+- **Defender.** The EICAR samples are the **real, inert EICAR test string**, so real-time AV quarantines them on write — and then the signature row catches nothing because the files are gone. **Exclude `data/` from Defender before generating/scanning** (`Add-MpPreference -ExclusionPath <repo>\data`, admin). The `scan`/`staircase` commands tolerate missing samples — they warn `N sample(s) absent` and evaluate the survivors — but the EICAR rows are only real with the exclusion in place. The YARA ruleset also contains the EICAR string for the same reason.
 
 ## 7. Tests
 

@@ -28,19 +28,26 @@ public sealed class SsdeepDetector(string fuzzyDatabasePath, int similarityThres
         foreach (var known in _knownBad.Value)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            best = Math.Max(best, Comparer.Compare(hash, known));
+            best = Math.Max(best, Similarity(hash, known));
             if (best >= similarityThreshold)
                 break;
         }
         return DetectorVerdict.Definitive(Name, best >= similarityThreshold);
+
+        // ssdeep only compares hashes of compatible block sizes; SSDEEP.NET throws when they are too far apart
+        // (e.g. a tiny file vs a large one). That just means "not similar", so treat it as a score of 0.
+        static int Similarity(string a, string b)
+        {
+            try { return Comparer.Compare(a, b); }
+            catch { return 0; }
+        }
     }
 
     /// <summary>The ssdeep hash of a file (null if the file is too small to hash) — used to build a fuzzy database.</summary>
-    public static string? ComputeHash(string path)
-    {
-        var bytes = File.ReadAllBytes(path);
-        return Hasher.HashBuffer(bytes, bytes.Length, FuzzyHashMode.None);
-    }
+    public static string? ComputeHash(string path) => ComputeHash(File.ReadAllBytes(path));
+
+    /// <summary>The ssdeep hash of a byte buffer (null if too small to hash).</summary>
+    public static string? ComputeHash(byte[] bytes) => Hasher.HashBuffer(bytes, bytes.Length, FuzzyHashMode.None);
 
     // One ssdeep hash per line; blank lines and '#' comments ignored. A missing database means nothing matches.
     private static IReadOnlyList<string> LoadDatabase(string path)

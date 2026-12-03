@@ -1,44 +1,47 @@
-using SWAV.Generator.Compilation;
-using SWAV.Generator.Generators;
+using SWAV.Core.Models;
 
 namespace SWAV.Generator.Generators.Positive;
 
-// Positive: a trivial, runnable hello-world program carrying an EICAR variant as overlay data appended to the
-// compiled PE. The program itself does nothing harmful — the point is static detection: a signature/fuzzy
-// scanner must catch the embedded EICAR. Rotating through the variants (see EicarVariants) means the on-disk
-// bytes differ per sample, so this exercises fuzzy matching against the detector's single canonical pattern
-// rather than exact-hash matching.
-//
-// The variant bytes are appended after compilation rather than baked into the source, so the real EICAR string
-// never passes through the temporary .cs file — only into the finished sample. The marker defaults to the EICAR
-// variants; tests override it with a harmless stand-in to stay Defender-safe.
-public sealed class EicarCarrierGenerator : CompiledSampleGenerator
+// Writes the EICAR-carrier family (see EicarCarrier) as samples — the reference, its mild near-duplicates, and the
+// heavily-mutated carriers — all malicious (every one embeds the EICAR string). No compilation: the bytes ARE the
+// sample. The family is ordered [ref, mild, heavy, mild, heavy] so that even a small requested count still yields
+// one of each tier, keeping the staircase demonstration (fuzzy catches mild, misses heavy, YARA catches all) intact.
+public sealed class EicarCarrierGenerator : ISampleGenerator
 {
-    private readonly IReadOnlyList<byte[]> _variants;
+    private static readonly IReadOnlyList<(string Stem, byte[] Bytes)> Family = BuildFamily();
 
-    public EicarCarrierGenerator(CodeCompiler compiler, int seed = 1, IReadOnlyList<byte[]>? variants = null)
-        : base(compiler, seed)
-        => _variants = variants is { Count: > 0 } ? variants : EicarVariants.All();
+    public string Name => "EicarCarrier";
+    public SampleCategory Category => SampleCategory.Positive;
 
-    public override string Name => "EicarCarrier";
-    public override SampleCategory Category => SampleCategory.Positive;
-    protected override string FileStem => "eicar";
-    protected override bool IsMalicious => true;
-
-    protected override string BuildSource(Random random)
-        => Template.Replace("__TOKEN__", random.Next(100_000, 999_999).ToString());
-
-    protected override async Task PostProcessAsync(string exePath, int index, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<Sample>> GenerateAsync(
+        string outputDirectory,
+        int count,
+        CancellationToken cancellationToken = default)
     {
-        // Rotate through the variants by index so a run spreads samples across all of them, deterministically and
-        // independent of the (concurrent) completion order.
-        var variant = _variants[index % _variants.Count];
-        await using var stream = new FileStream(exePath, FileMode.Append);
-        await stream.WriteAsync(variant, cancellationToken);
+        Directory.CreateDirectory(outputDirectory);
+
+        var samples = new List<Sample>(count);
+        for (var i = 0; i < count; i++)
+        {
+            var (stem, bytes) = Family[i % Family.Count];
+            var path = Path.Combine(outputDirectory, $"{stem}_{i + 1:D2}.com");
+            await File.WriteAllBytesAsync(path, bytes, cancellationToken);
+            samples.Add(new Sample(path, IsMalicious: true));
+        }
+        return samples;
     }
 
-    private const string Template = """
-        using System;
-        Console.WriteLine("hello __TOKEN__");
-        """;
+    private static IReadOnlyList<(string, byte[])> BuildFamily()
+    {
+        var mild = EicarCarrier.MildVariants();
+        var heavy = EicarCarrier.HeavyVariants();
+        return
+        [
+            ("carrier_ref",   EicarCarrier.Reference()),
+            ("carrier_mild",  mild[0]),
+            ("carrier_heavy", heavy[0]),
+            ("carrier_mild",  mild[1]),
+            ("carrier_heavy", heavy[1]),
+        ];
+    }
 }

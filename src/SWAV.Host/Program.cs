@@ -35,22 +35,31 @@ if (args is ["scan", ..])
     var corpusRoot = Path.Combine(dataRoot, "generated"); // the generated corpus + its manifest
     var rulesPath = Path.Combine(dataRoot, "signatures", "rules.yar");
     YaraRuleset.WriteDefault(rulesPath);
+    SeedEicarSignature(Path.Combine(dataRoot, "signatures", "hashes.txt"), Path.Combine(dataRoot, "signatures", "fuzzy.txt"));
 
-    // Order is cheapest/highest-hit first among the definitive detectors: Signature (O(1) hash lookup) → YARA
-    // (bounded single-pass scan, catches the most here) → ssdeep (comparison cost grows with the fuzzy DB, lowest
-    // hit rate). The deny is a set-union so order is metric-neutral; this just minimises work via the early exit.
-    // EMBER (the probabilistic scorer) runs last — it never early-exits.
+    // Definitive detectors run Signature → ssdeep → YARA. The deny is a set-union, so order is metric-neutral: it
+    // only decides which detector is *credited* and where the early exit fires. ssdeep runs before YARA on purpose
+    // — it gives fuzzy hashing first crack at near-duplicates, so its real contribution is visible (nothing here,
+    // because of ssdeep's small-input cap — see docs/results.md) instead of being hidden behind YARA's broader
+    // content rules. EMBER (the probabilistic scorer) runs last — it never early-exits.
     var detectors = new IStaticDetector[]
     {
         new SignatureDetector(Path.Combine(dataRoot, "signatures", "hashes.txt")),
-        new YaraDetector(rulesPath),
         new SsdeepDetector(Path.Combine(dataRoot, "signatures", "fuzzy.txt")),
+        new YaraDetector(rulesPath),
         new EmberDetector(Path.Combine(dataRoot, "EMBER", "model.zip")),
     };
     var staticDetector = new StaticDetectorService(detectors);
 
     var manifest = JsonSerializer.Deserialize<List<ManifestEntry>>(
         await File.ReadAllTextAsync(Path.Combine(corpusRoot, "manifest.json")))!;
+
+    // Skip any sample missing on disk — real-time AV quarantines the raw EICAR files unless data/ is excluded.
+    var present = manifest
+        .Where(e => File.Exists(Path.Combine(corpusRoot, e.Path.Replace('/', Path.DirectorySeparatorChar))))
+        .ToList();
+    if (present.Count < manifest.Count)
+        Console.WriteLine($"WARNING: {manifest.Count - present.Count} sample(s) absent from disk — likely AV-quarantined. Exclude data/ from Defender so the EICAR samples are scanned.\n");
 
     // Hard (definitive) verdict is the only conclusive static decision; the soft EMBER prior rides along on Score
     // and is the seed for the dynamic stage, so we report it separately rather than folding it into the matrix.
@@ -60,7 +69,7 @@ if (args is ["scan", ..])
     var deferredMal = new List<double>();
     var deferredBen = new List<double>();
 
-    foreach (var entry in manifest)
+    foreach (var entry in present)
     {
         var path = Path.Combine(corpusRoot, entry.Path.Replace('/', Path.DirectorySeparatorChar));
         var result = await staticDetector.ScanAsync(new Sample(path, entry.Malicious));
@@ -90,9 +99,9 @@ if (args is ["scan", ..])
     var fpr = fp + tn > 0 ? fp / (double)(fp + tn) : 0.0;   // benign wrongly denied
     var fnr = fn + tp > 0 ? fn / (double)(fn + tp) : 0.0;   // malicious not denied
 
-    Console.WriteLine($"Scanned {manifest.Count} samples.");
+    Console.WriteLine($"Scanned {present.Count} samples.");
     Console.WriteLine("Static (definitive) verdict — Deny only on a signature/ssdeep/YARA match; soft EMBER prior deferred:");
-    Console.WriteLine($"  TP={tp} TN={tn} FP={fp} FN={fn}   accuracy = {(tp + tn) / (double)manifest.Count:F3}");
+    Console.WriteLine($"  TP={tp} TN={tn} FP={fp} FN={fn}   accuracy = {(tp + tn) / (double)present.Count:F3}");
     Console.WriteLine($"  FPR = {fpr:F3}   FNR = {fnr:F3}");
     Console.WriteLine("  (FN here = evasive malware not conclusively blocked — carried forward as a prior, not cleared)");
     Console.WriteLine("  definitive hits: " + string.Join(", ", definitiveHits.Select(kv => $"{kv.Key}={kv.Value}")));
@@ -109,9 +118,17 @@ if (args is ["staircase", ..])
     var corpusRoot = Path.Combine(dataRoot, "generated");
     var rulesPath = Path.Combine(dataRoot, "signatures", "rules.yar");
     YaraRuleset.WriteDefault(rulesPath);
+    SeedEicarSignature(Path.Combine(dataRoot, "signatures", "hashes.txt"), Path.Combine(dataRoot, "signatures", "fuzzy.txt"));
 
     var manifest = JsonSerializer.Deserialize<List<ManifestEntry>>(
         await File.ReadAllTextAsync(Path.Combine(corpusRoot, "manifest.json")))!;
+
+    // Skip any sample missing on disk — real-time AV quarantines the raw EICAR files unless data/ is excluded.
+    var present = manifest
+        .Where(e => File.Exists(Path.Combine(corpusRoot, e.Path.Replace('/', Path.DirectorySeparatorChar))))
+        .ToList();
+    if (present.Count < manifest.Count)
+        Console.WriteLine($"WARNING: {manifest.Count - present.Count} sample(s) absent from disk — likely AV-quarantined. Exclude data/ from Defender so the EICAR rows are real. Evaluating the {present.Count} present.\n");
 
     var signature = new SignatureDetector(Path.Combine(dataRoot, "signatures", "hashes.txt"));
     var ssdeep = new SsdeepDetector(Path.Combine(dataRoot, "signatures", "fuzzy.txt"));
@@ -121,21 +138,23 @@ if (args is ["staircase", ..])
     var emberScorer = new EmberDetector(emberModel);                           // EMBER as a soft prior
 
     // Each step adds one component to the previous pipeline; the last two show the EMBER decider→scorer demotion.
-    // Components are added cheapest/highest-hit first (Signature → YARA → ssdeep), matching the runtime order.
-    (string Label, string Sig, string Yara, string Ssd, string Ember, IStaticDetector[] Detectors)[] steps =
+    // Order is Signature → ssdeep → YARA, matching the runtime pipeline. ssdeep is added before YARA deliberately:
+    // its row then shows what fuzzy hashing catches on its own (nothing — the small-input cap), instead of YARA
+    // silently absorbing the credit one step earlier.
+    (string Label, string Sig, string Ssd, string Yara, string Ember, IStaticDetector[] Detectors)[] steps =
     [
         ("Signature only",    "decider", "absent",  "absent",  "absent",  [signature]),
-        ("+ YARA",            "decider", "decider", "absent",  "absent",  [signature, yara]),
-        ("+ ssdeep",          "decider", "decider", "decider", "absent",  [signature, yara, ssdeep]),
-        ("+ EMBER (decider)", "decider", "decider", "decider", "decider", [signature, yara, ssdeep, emberDecider]),
-        ("+ EMBER (scorer)",  "decider", "decider", "decider", "scorer",  [signature, yara, ssdeep, emberScorer]),
+        ("+ ssdeep",          "decider", "decider", "absent",  "absent",  [signature, ssdeep]),
+        ("+ YARA",            "decider", "decider", "decider", "absent",  [signature, ssdeep, yara]),
+        ("+ EMBER (decider)", "decider", "decider", "decider", "decider", [signature, ssdeep, yara, emberDecider]),
+        ("+ EMBER (scorer)",  "decider", "decider", "decider", "scorer",  [signature, ssdeep, yara, emberScorer]),
     ];
 
     async Task<(int Tp, int Tn, int Fp, int Fn)> Evaluate(IStaticDetector[] detectors)
     {
         var svc = new StaticDetectorService(detectors);
         int tp = 0, tn = 0, fp = 0, fn = 0;
-        foreach (var entry in manifest)
+        foreach (var entry in present)
         {
             var path = Path.Combine(corpusRoot, entry.Path.Replace('/', Path.DirectorySeparatorChar));
             var denied = (await svc.ScanAsync(new Sample(path, entry.Malicious))).Verdict == Verdict.Deny;
@@ -145,15 +164,15 @@ if (args is ["staircase", ..])
         return (tp, tn, fp, fn);
     }
 
-    Console.WriteLine($"Staircase over {manifest.Count} samples (public SHA-256 DB: {CountDbEntries(Path.Combine(dataRoot, "signatures", "hashes.txt"))} hashes; fuzzy DB: {CountDbEntries(Path.Combine(dataRoot, "signatures", "fuzzy.txt"))} entries):\n");
-    Console.WriteLine("| Step | Signature | YARA | ssdeep | EMBER | FPR | FNR | TP/TN/FP/FN |");
-    Console.WriteLine("|------|-----------|------|--------|-------|-----|-----|-------------|");
+    Console.WriteLine($"Staircase over {present.Count} samples (public SHA-256 DB: {CountDbEntries(Path.Combine(dataRoot, "signatures", "hashes.txt"))} hashes; fuzzy DB: {CountDbEntries(Path.Combine(dataRoot, "signatures", "fuzzy.txt"))} entries):\n");
+    Console.WriteLine("| Step | Signature | ssdeep | YARA | EMBER | FPR | FNR | TP/TN/FP/FN |");
+    Console.WriteLine("|------|-----------|--------|------|-------|-----|-----|-------------|");
     foreach (var step in steps)
     {
         var (tp, tn, fp, fn) = await Evaluate(step.Detectors);
         var fpr = fp + tn > 0 ? fp / (double)(fp + tn) : 0.0;
         var fnr = fn + tp > 0 ? fn / (double)(fn + tp) : 0.0;
-        Console.WriteLine($"| {step.Label} | {step.Sig} | {step.Yara} | {step.Ssd} | {step.Ember} | {fpr:F3} | {fnr:F3} | {tp}/{tn}/{fp}/{fn} |");
+        Console.WriteLine($"| {step.Label} | {step.Sig} | {step.Ssd} | {step.Yara} | {step.Ember} | {fpr:F3} | {fnr:F3} | {tp}/{tn}/{fp}/{fn} |");
     }
     return 0;
 
@@ -170,7 +189,8 @@ var sampleGenerators = new ISampleGenerator[]
     new FileChurnGenerator(compiler),
     new LoopbackBeaconGenerator(compiler),
     new InertPackerGenerator(compiler),
-    new EicarCarrierGenerator(compiler),
+    new EicarGenerator(),
+    new EicarCarrierGenerator(),
     new PackerGenerator(),
     new SelfExtractingPackerGenerator(compiler),
     // new RansomwareGenerator(),   // live payload — author & vet in a sandbox first; see docs/generator.md.
@@ -191,6 +211,33 @@ Console.WriteLine($"Generating corpus into {outputDirectory} ...");
 var corpus = await generator.GenerateCorpusAsync();
 Console.WriteLine($"Done: {corpus.Count} samples.");
 return 0;
+
+// Seed the DBs with the one signature our synthetic corpus legitimately shares with real AV databases: the
+// canonical EICAR. ONLY the canonical form — so the exact SHA-256 detector catches a canonical EICAR file but
+// misses its whitespace variants (the exact-vs-fuzzy lesson). Idempotent. See EicarGenerator and docs/results.md.
+static void SeedEicarSignature(string hashesPath, string fuzzyPath)
+{
+    var eicar = EicarVariants.Canonical();
+    AppendIfMissing(hashesPath, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(eicar)),
+        "# canonical EICAR SHA-256 (seeded — see docs/results.md)");
+
+    if (SsdeepDetector.ComputeHash(eicar) is { } fuzzy)
+        AppendIfMissing(fuzzyPath, fuzzy, "# canonical EICAR ssdeep (seeded — scores too low to fire; see docs/results.md)");
+
+    // Seed the EICAR-CARRIER reference ssdeep. Unlike the 68-byte canonical EICAR (which ssdeep caps at ~18), the
+    // ~3 KB carrier is large enough to match: this is what lets fuzzy hashing catch the reference and its mild
+    // variants while still missing the heavy ones. See EicarCarrier and docs/results.md.
+    if (SsdeepDetector.ComputeHash(EicarCarrier.Reference()) is { } carrierFuzzy)
+        AppendIfMissing(fuzzyPath, carrierFuzzy, "# EICAR-carrier reference ssdeep (seeded — see docs/results.md)");
+
+    static void AppendIfMissing(string path, string value, string comment)
+    {
+        if (File.Exists(path) && File.ReadLines(path).Any(l => l.Trim().Equals(value, StringComparison.OrdinalIgnoreCase)))
+            return;
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.AppendAllText(path, $"{comment}{Environment.NewLine}{value}{Environment.NewLine}");
+    }
+}
 
 internal sealed record ManifestEntry(
     [property: JsonPropertyName("path")] string Path,
