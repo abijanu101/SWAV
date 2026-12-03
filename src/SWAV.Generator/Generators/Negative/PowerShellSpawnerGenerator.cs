@@ -14,21 +14,5 @@ public sealed class PowerShellSpawnerGenerator(CodeCompiler compiler, int seed =
     protected override string FileStem => "ps_spawn";
     protected override bool IsMalicious => false;
 
-    protected override string BuildSource(Random random)
-        => Template.Replace("__TOKEN__", random.Next(100_000, 999_999).ToString());
-
-    private const string Template = """
-        using System;
-        using System.Diagnostics;
-
-        var psi = new ProcessStartInfo("powershell",
-            "-NoProfile -NonInteractive -Command \"Write-Output 'benign-__TOKEN__'\"")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        using var p = Process.Start(psi);
-        p?.WaitForExit();
-        Console.WriteLine("spawned __TOKEN__");
-        """;
+    protected override string BuildSource(Random random) => SuspiciousBehaviors.PowerShellSpawn.BuildSource(random);
 }

@@ -1,6 +1,10 @@
-data/samples
-data/dummies
-data/EMBER
+# Generated evaluation corpus (samples, dummies, manifest) — rebuilt from scratch each run.
+data/generated/
+# EMBER subset + trained model — downloaded/trained locally, large.
+data/EMBER/
+# Public signature DBs — downloaded (see docs/static.md); rules.yar is generated and kept.
+data/signatures/hashes.txt
+data/signatures/fuzzy.txt
 
 
 ## A streamlined .gitignore for modern .NET projects

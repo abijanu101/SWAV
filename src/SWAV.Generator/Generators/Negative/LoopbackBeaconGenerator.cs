@@ -14,27 +14,5 @@ public sealed class LoopbackBeaconGenerator(CodeCompiler compiler, int seed = 1)
     protected override string FileStem => "beacon";
     protected override bool IsMalicious => false;
 
-    protected override string BuildSource(Random random)
-        => Template
-            .Replace("__PORT__", random.Next(49_152, 65_535).ToString())
-            .Replace("__SLEEP__", random.Next(150, 400).ToString());
-
-    private const string Template = """
-        using System;
-        using System.Net;
-        using System.Net.Sockets;
-        using System.Threading;
-
-        var listener = new TcpListener(IPAddress.Loopback, __PORT__);
-        try
-        {
-            listener.Start();
-            Console.WriteLine("listening on 127.0.0.1:__PORT__");
-            Thread.Sleep(__SLEEP__);
-        }
-        finally
-        {
-            listener.Stop();
-        }
-        """;
+    protected override string BuildSource(Random random) => SuspiciousBehaviors.LoopbackBeacon.BuildSource(random);
 }

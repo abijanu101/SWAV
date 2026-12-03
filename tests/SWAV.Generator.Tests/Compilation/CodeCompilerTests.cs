@@ -43,6 +43,29 @@ public sealed class CodeCompilerTests : IDisposable
     }
 
     [Fact]
+    public async Task Compilation_is_deterministic()
+    {
+        const string source = """
+            using System;
+            Console.WriteLine("same");
+            """;
+        var compiler = new CodeCompiler();
+
+        // Same output name + same source across two runs = what re-running the generator does. (The assembly name
+        // derives from the output file name, so the name must match for the comparison to be meaningful.)
+        var run1 = Path.Combine(Directory.CreateTempSubdirectory("det1-").FullName, "Sample.exe");
+        var run2 = Path.Combine(Directory.CreateTempSubdirectory("det2-").FullName, "Sample.exe");
+        await compiler.CompileAsync(source, run1);
+        await compiler.CompileAsync(source, run2);
+
+        // Identical source must yield byte-identical PEs (relies on csc /deterministic).
+        Assert.Equal(await File.ReadAllBytesAsync(run1), await File.ReadAllBytesAsync(run2));
+
+        Directory.Delete(Path.GetDirectoryName(run1)!, true);
+        Directory.Delete(Path.GetDirectoryName(run2)!, true);
+    }
+
+    [Fact]
     public async Task Reports_compiler_errors()
     {
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(

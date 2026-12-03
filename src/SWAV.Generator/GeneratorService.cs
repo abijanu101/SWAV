@@ -14,8 +14,8 @@ namespace SWAV.Generator;
 //
 // It only routes generators and splits the requested sample counts across them; it knows nothing about any one
 // technique. negativeCount is divided as evenly as possible across the negative generators, positiveCount across
-// the positive ones (remainder handed to the earliest generators). Writing is additive, so clear outputDirectory
-// first for a fresh corpus.
+// the positive ones (remainder handed to the earliest generators). outputDirectory is wiped at the start of every
+// run, so each corpus is a clean rebuild with no leftovers from a prior generator set.
 public sealed class GeneratorService(
     IEnumerable<ISampleGenerator> sampleGenerators,
     IEnumerable<IDummyFileGenerator> dummyFileGenerators,
@@ -35,6 +35,12 @@ public sealed class GeneratorService(
 
     public async Task<IReadOnlyList<Sample>> GenerateCorpusAsync(CancellationToken cancellationToken = default)
     {
+        // Wipe any previous corpus so a run never leaves orphaned samples (e.g. from a removed generator) that the
+        // manifest no longer lists. The whole output tree holds only generated artifacts — inputs such as the YARA
+        // ruleset and the EMBER model live outside it — so clearing it wholesale is safe.
+        if (Directory.Exists(_outputDirectory))
+            Directory.Delete(_outputDirectory, recursive: true);
+
         Directory.CreateDirectory(NegativeDirectory);
         Directory.CreateDirectory(PositiveDirectory);
 

@@ -14,31 +14,5 @@ public sealed class FileChurnGenerator(CodeCompiler compiler, int seed = 1)
     protected override string FileStem => "churn";
     protected override bool IsMalicious => false;
 
-    protected override string BuildSource(Random random)
-        => Template
-            .Replace("__TAG__", random.Next(100_000, 999_999).ToString())
-            .Replace("__ROUNDS__", random.Next(30, 80).ToString());
-
-    private const string Template = """
-        using System;
-        using System.IO;
-
-        string work = Path.Combine(Path.GetTempPath(), "swav_churn___TAG__");
-        Directory.CreateDirectory(work);
-        try
-        {
-            for (int i = 0; i < __ROUNDS__; i++)
-            {
-                string f = Path.Combine(work, $"f{i}.dat");
-                File.WriteAllText(f, Guid.NewGuid().ToString());
-                File.AppendAllText(f, "rewritten");
-                File.Delete(f);
-            }
-            Console.WriteLine("churn done");
-        }
-        finally
-        {
-            try { Directory.Delete(work, true); } catch { }
-        }
-        """;
+    protected override string BuildSource(Random random) => SuspiciousBehaviors.FileChurn.BuildSource(random);
 }

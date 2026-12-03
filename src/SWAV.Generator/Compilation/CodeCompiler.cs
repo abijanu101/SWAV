@@ -54,6 +54,9 @@ public sealed class CodeCompiler
             psi.ArgumentList.Add("/target:exe");
             psi.ArgumentList.Add("/optimize+");
             psi.ArgumentList.Add("/nullable:enable");
+            // Reproducible output: without this csc stamps a random MVID and a build timestamp, so identical
+            // source would produce different bytes each run and break the seed-determinism guarantee.
+            psi.ArgumentList.Add("/deterministic");
             psi.ArgumentList.Add($"/out:{outputExePath}");
             foreach (var reference in _referencePaths)
                 psi.ArgumentList.Add($"/reference:{reference}");

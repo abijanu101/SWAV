@@ -8,11 +8,16 @@ On disk a corpus looks like:
 
 ```
 data/
-├── samples/negative/   benign .exe
-├── samples/positive/   malicious .exe / .bin
-├── dummies/            decoy .docx / .xlsx
-└── manifest.json       { path, malicious, generator } per sample
+├── generated/          ← generated each run, wiped first, gitignored
+│   ├── samples/negative/   benign .exe
+│   ├── samples/positive/   malicious .exe / .bin
+│   ├── dummies/            decoy .docx / .xlsx
+│   └── manifest.json       { path, malicious, generator } per sample
+├── signatures/         committed inputs: YARA ruleset, hash DBs
+└── EMBER/              EMBER subset + trained model
 ```
+
+Only `data/generated/` is produced by the generator (and is wiped and rebuilt on every run); the detector inputs under `data/signatures/` and `data/EMBER/` sit outside it and are never touched.
 
 ## 1. High-level design
 
@@ -24,33 +29,43 @@ Each artifact type and the class that produces it:
 | PowerShell launcher (`ps_spawn_NN.exe`) | Negative · benign | `PowerShellSpawnerGenerator` | compiled C#; spawns `powershell` with a harmless command |
 | File-churn program (`churn_NN.exe`) | Negative · benign | `FileChurnGenerator` | compiled C#; create/modify/delete in a private temp dir |
 | Loopback beacon (`beacon_NN.exe`) | Negative · benign | `LoopbackBeaconGenerator` | compiled C#; opens a `127.0.0.1` listener briefly |
+| Inert packer (`inertpack_NN.exe`) | Negative · benign | `InertPackerGenerator` | compiled stub packing a *real malicious* payload with the same container as the self-extracting packer, but unpacks it to memory and discards it — never runs it |
 | EICAR carrier (`eicar_NN.exe`) | Positive · malicious | `EicarCarrierGenerator` | compiled hello-world + an EICAR variant appended as overlay |
 | Packed payload (`packed_NN.bin`) | Positive · malicious | `PackerGenerator` | `Deflate` + XOR container of its own payload |
+| Self-extracting packer (`sxpacked_NN.exe`) | Positive · malicious | `SelfExtractingPackerGenerator` | compiled stub embedding a compressed+obfuscated suspicious-behaviour payload it drops and spawns at runtime |
 | Ransomware (`.exe`) | Positive · malicious | `RansomwareGenerator` | **stub** — author & vet in a sandbox |
 | Decoy document (`*.docx`) | decoy | `DocxGenerator` | hand-written OOXML package |
 | Decoy spreadsheet (`*.xlsx`) | decoy | `XlsxGenerator` | hand-written OOXML package |
 
 Everything is sequenced by **`GeneratorService`**, built on shared infrastructure: **`CodeCompiler`** (C# → PE), **`CompiledSampleGenerator`** (base for the compiled leaves), **`EicarVariants`** and **`MinimalOoxml`** (helpers).
 
-The three hard negatives (`ps_spawn`, `churn`, `beacon`) are the **false-positive stress test**: they raise behavioural signals (spawn PowerShell, ransomware-like file access, a listening socket) while doing no harm, so a good engine flags the pattern without convicting.
+The hard negatives are the **false-positive stress test**: they raise a suspicious signal while doing no harm, so a good engine flags the pattern without convicting. `ps_spawn`/`churn`/`beacon` raise *behavioural* signals (spawn PowerShell, ransomware-like file access, a listening socket). `inertpack` raises a *static* one: it is a byte-for-byte-shaped twin of the malicious self-extracting packer — same high-entropy packed blob — yet it never executes its payload. EMBER scores the two packers identically (it cannot tell them apart on disk), which is exactly why the static stage treats EMBER as a soft prior and defers rather than convicting; see `docs/static.md`.
 
 ## 2. Component by component
 
-**`GeneratorService`** — the orchestrator. Creates the layout, generates decoys first, then runs each category: `negativeCount`/`positiveCount` are split as evenly as possible across that category's generators (`SplitEvenly`, remainder to the earliest), and each generator is asked for its share. Writes `manifest.json` and returns the corpus. Generation is **additive** (never deletes); defaults are 20/20 samples and 10 decoys per type.
+**`GeneratorService`** — the orchestrator. **Wipes the output directory first** (so a run never leaves orphaned samples from a since-removed generator), recreates the layout, generates decoys first, then runs each category: `negativeCount`/`positiveCount` are split as evenly as possible across that category's generators (`SplitEvenly`, remainder to the earliest), and each generator is asked for its share. Writes `manifest.json` and returns the corpus. Defaults are 20/20 samples and 10 decoys per type.
 
 **`ISampleGenerator`** — one technique per implementation: `Name`, `Category`, and `GenerateAsync(outputDirectory, count, ct)`. Generators are **standalone** — each builds from scratch, so order doesn't matter. **`IDummyFileGenerator`** is the decoy equivalent (`Extension`, `GenerateAsync(directory, count, ct)`). **`SampleCategory`** (`Negative`/`Positive`) fixes both output routing and the ground-truth label.
 
-**`CodeCompiler`** — compiles a C# source string into a runnable PE by invoking the SDK's `csc.dll` as a child `dotnet` process. Paths (csc, the reference pack, the runtime version) are discovered from the running runtime, not hard-coded; it also emits the `.runtimeconfig.json` (with `rollForward: LatestMinor`) so the sample runs against whatever matching runtime the sandbox has. A non-zero exit throws with the compiler output.
+**`CodeCompiler`** — compiles a C# source string into a runnable PE by invoking the SDK's `csc.dll` as a child `dotnet` process. Paths (csc, the reference pack, the runtime version) are discovered from the running runtime, not hard-coded; it also emits the `.runtimeconfig.json` (with `rollForward: LatestMinor`) so the sample runs against whatever matching runtime the sandbox has. Compilation is `/deterministic`, so identical source yields byte-identical PEs (re-running the generator reproduces the corpus). A non-zero exit throws with the compiler output.
 
-**`CompiledSampleGenerator`** — abstract base implementing the count loop, file naming (`<stem>_NN.exe`) and compilation. A leaf supplies only `FileStem`, `IsMalicious`, and `BuildSource(Random)`; an optional `PostProcessAsync` hook runs after compilation. The `Random` is seeded, so each sample's source varies slightly (distinct bytes/hashes) yet runs repeat.
+**`CompiledSampleGenerator`** — abstract base for the compiled leaves; a leaf supplies only `FileStem`, `IsMalicious`, `BuildSource(Random)`, and optionally a `PostProcessAsync(exePath, index, ct)` hook. It runs in **two phases**: phase 1 builds every sample's source *sequentially* from the seeded `Random` (so a given seed always yields the same corpus), then phase 2 compiles and post-processes them *concurrently* via `Parallel.ForEachAsync` bounded to the core count — compilation dominates the runtime and the compiles are independent. Results are returned in index order regardless of completion order; the `PostProcessAsync` hook takes the sample index rather than shared state so it stays correct under concurrency.
 
-**Negative leaves** (`SimpleBenign`, `PowerShellSpawner`, `FileChurn`, `LoopbackBeacon`) — each is a `BuildSource` returning a small C# program from a template, with a few per-sample constants substituted (a token, a port, a round count). That's the whole leaf.
+**Negative leaves** (`SimpleBenign`, `PowerShellSpawner`, `FileChurn`, `LoopbackBeacon`) — each is a one-line `BuildSource`. `SimpleBenign` inlines a trivial arithmetic/print program; the other three delegate to the matching `SuspiciousBehaviors` template (so the behaviour has a single definition, shared with the packer). That's the whole leaf.
 
 **`EicarVariants`** — the canonical EICAR test string plus its spec-permitted trailing-whitespace variants. Stored base64 so the literal never sits contiguously in our own assembly (which Defender would quarantine); decoded only at generation time. The detector holds **only** the canonical form, so carrying variants makes detection a **fuzzy** match rather than exact.
 
 **`EicarCarrierGenerator`** — compiles a trivial hello-world, then (in `PostProcessAsync`) appends one EICAR variant as **overlay data** after the PE, rotating through the variants across samples. Appending post-compile keeps the real EICAR string out of the temporary `.cs`.
 
-**`PackerGenerator`** — not compiled; it `Pack`s its own payload (an EICAR variant) into a self-describing container — `8-byte magic | 4-byte LE length | XOR(Deflate(payload), key)`. The bytes no longer match a signature or exact hash and entropy climbs: the **static-evasion test**. `Unpack` round-trips it (asserted by tests, and a reference for a future unpacker).
+**`PackerGenerator`** — not compiled; it `Pack`s its own payload (an EICAR variant) into a self-describing container — `8-byte magic | 4-byte LE length | XOR(Deflate(payload), key)`. The bytes no longer match a signature or exact hash and entropy climbs: a first **static-evasion test**. `Unpack` round-trips it (asserted by tests, and a reference for a future unpacker). The fixed `SWAVPK01` magic is itself a YARA target, so this container is *caught* statically — it isolates the compression/XOR step from the harder problem the next generator tackles.
+
+**`SelfExtractingPackerGenerator`** — the real static-evasion showcase, and the bridge to dynamic analysis. For each sample it compiles a suspicious-behaviour payload (reusing `SuspiciousBehaviors`, the same templates the hard negatives run in the open), `Deflate`+XORs it, base64-encodes the blob, and embeds it in a second C# **stub** that it compiles to a runnable `sxpacked_NN.exe`. On disk the payload's code, strings and the container magic are all gone, so **signature, ssdeep and YARA find nothing to match**. At runtime the stub reverses the chain — decode → de-XOR → inflate → drop `payload.exe` + its runtimeconfig to a temp dir → launch it as a **child process** — so the malicious behaviour only exists while running, where a dynamic detector can see it. (In the current corpus the three signature-based detectors are indeed evaded; EMBER's byte-histogram/entropy features react to the high-entropy embedded blob, but only as a soft prior — it scores this packer and the benign inert packer the same, so it suspects without separating. See `docs/static.md`.)
+
+**`InertPackerGenerator`** — the hard-negative twin of the self-extracting packer, and the sharpest case for dynamic analysis. It packs a *genuinely malicious* payload (a compiled suspicious-behaviour program) with the **same `Packing` container**, so on disk it is a static twin of a `sxpacked_*` positive: same high-entropy blob, no magic, no cleartext strings. The only difference is the stub's tail — it inflates the payload **to memory and discards it** (prints the byte count and exits), never writing or spawning it. Possessing packed malware is not executing it, so the sample is honestly labelled benign. Because it is statically indistinguishable from the positive packer, any detector that relies on byte statistics scores it the same: EMBER gives it an elevated prior equal to the malicious packer's, so the static stage (which treats EMBER as a soft prior, not a verdict) correctly refuses to convict on that signal alone. It is the corpus's planted **can't-tell-statically** case — the one dynamic analysis has to resolve.
+
+**`Packing`** — the one pack transform both packers share: `payload → base64(XOR(Deflate(payload), key))`, plus the decode/inflate stub preamble. Sharing it is what *guarantees* the positive (`SelfExtractingPackerGenerator`) and the negative (`InertPackerGenerator`) emit the same kind of container, so the only thing that can distinguish them is runtime behaviour, not bytes. Each generator appends its own stub tail (spawn vs. discard).
+
+**`SuspiciousBehaviors`** — the shared library of suspicious-but-harmless behaviours (`PowerShellSpawn`, `FileChurn`, `LoopbackBeacon`), each a `Func<Random, string>` building a compilable C# program with per-sample constants substituted. Used in three places: the hard-negative leaves run them *in the open*, the self-extracting packer *hides and runs* one, and the inert packer *hides but never runs* one — so each negative/positive contrast turns on a single variable (concealment, or execution) while the behaviour stays fixed.
 
 **`RansomwareGenerator`** — contract-only stub that throws. Live destructive code is the author's to write and vet against real decoy-directory guard rails; the contract is in place so it drops into the pipeline later untouched.
 
@@ -68,13 +83,17 @@ The three hard negatives (`ps_spawn`, `churn`, `beacon`) are the **false-positiv
 | Property patterns | `key is { Length: > 0 }`, `variants is { Count: > 0 }` | concise "non-null and non-empty" defaulting |
 | `BinaryPrimitives` | `PackerGenerator` | explicit little-endian length field |
 | `DeflateStream` / `ReadExactly` | `PackerGenerator` | compression + exact-length decompression |
+| Compile-a-stub-that-embeds-a-compiled-payload | `SelfExtractingPackerGenerator`, `InertPackerGenerator` | two `csc` passes: payload → blob → stub, so the payload never sits in cleartext on disk |
+| Shared pack transform + stub preamble | `Packing` | one container definition makes the positive and negative packers static twins; they differ only in the stub tail |
+| Shared behaviour templates (`record Behavior(Func<Random,string>)`) | `SuspiciousBehaviors` | one definition drives the open hard-negatives, the hidden-and-run packer payload, and the hidden-but-inert packer payload |
 | `Convert.ToHexStringLower` | data generators' `Token` | seeded high-entropy filler |
 | `ProcessStartInfo.ArgumentList` | `CodeCompiler` | pass 160+ `/reference:` args without a shell or quoting |
 | Template-method pattern | `CompiledSampleGenerator` + leaves | one place owns the loop; leaves own only their source |
-| `async`/`await` + `CancellationToken` throughout | all generators | cooperative cancellation of a long corpus run |
+| `Parallel.ForEachAsync` (bounded) | `CompiledSampleGenerator` | fan out the slow `csc` calls across cores while sources stay sequential/deterministic |
+| `async`/`await` + `CancellationToken` throughout | all generators | concurrent compilation + cooperative cancellation of a long corpus run |
 
 File-scoped namespaces, nullable reference types, target-typed `new`, and expression-bodied members are used throughout.
 
 ---
 
-*Operational note: a real run writes EICAR into `samples/positive/`, so exclude the output `data/` directory from Defender first (see `docs/signatures.md`). The manifest uses reflection-based JSON, which works under normal execution but would need a source-generated context if `SWAV.Host` is ever published trimmed/AOT.*
+*Operational note: a real run writes EICAR into `data/generated/samples/positive/`, so exclude the `data/` directory from Defender first (see `docs/static.md`). The whole `data/generated/` tree is wiped and rebuilt on every run — never put anything you want to keep there. The manifest uses reflection-based JSON, which works under normal execution but would need a source-generated context if `SWAV.Host` is ever published trimmed/AOT.*

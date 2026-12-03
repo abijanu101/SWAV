@@ -15,7 +15,6 @@ namespace SWAV.Generator.Generators.Positive;
 public sealed class EicarCarrierGenerator : CompiledSampleGenerator
 {
     private readonly IReadOnlyList<byte[]> _variants;
-    private int _next;
 
     public EicarCarrierGenerator(CodeCompiler compiler, int seed = 1, IReadOnlyList<byte[]>? variants = null)
         : base(compiler, seed)
@@ -29,10 +28,11 @@ public sealed class EicarCarrierGenerator : CompiledSampleGenerator
     protected override string BuildSource(Random random)
         => Template.Replace("__TOKEN__", random.Next(100_000, 999_999).ToString());
 
-    protected override async Task PostProcessAsync(string exePath, Random random, CancellationToken cancellationToken)
+    protected override async Task PostProcessAsync(string exePath, int index, CancellationToken cancellationToken)
     {
-        // Rotate deterministically through the variants so a run spreads samples across all of them.
-        var variant = _variants[_next++ % _variants.Count];
+        // Rotate through the variants by index so a run spreads samples across all of them, deterministically and
+        // independent of the (concurrent) completion order.
+        var variant = _variants[index % _variants.Count];
         await using var stream = new FileStream(exePath, FileMode.Append);
         await stream.WriteAsync(variant, cancellationToken);
     }
