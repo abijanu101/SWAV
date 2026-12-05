@@ -68,26 +68,26 @@ public sealed class EmberDetectorTests : IDisposable
     }
 
     [Fact]
-    public async Task Flags_a_high_entropy_sample()
+    public void Flags_a_high_entropy_sample()
     {
         var file = WriteFile("packed.bin", HighEntropy(8192, 777));
-        var verdict = await new EmberDetector(_model).AnalyzeAsync(new Sample(file));
+        var verdict = new EmberDetector(_model).Analyze(new Sample(file));
         Assert.True(verdict.IsMalicious);
         Assert.Equal("EMBER", verdict.Detector);
     }
 
     [Fact]
-    public async Task Does_not_flag_a_low_entropy_sample()
+    public void Does_not_flag_a_low_entropy_sample()
     {
         var file = WriteFile("plain.bin", LowEntropy(8192, 777));
-        Assert.False((await new EmberDetector(_model).AnalyzeAsync(new Sample(file))).IsMalicious);
+        Assert.False((new EmberDetector(_model).Analyze(new Sample(file))).IsMalicious);
     }
 
     [Fact]
-    public async Task Abstains_when_no_model_is_present()
+    public void Abstains_when_no_model_is_present()
     {
         var file = WriteFile("x.bin", HighEntropy(8192, 1));
-        var verdict = await new EmberDetector(Path.Combine(_dir, "absent.zip")).AnalyzeAsync(new Sample(file));
+        var verdict = new EmberDetector(Path.Combine(_dir, "absent.zip")).Analyze(new Sample(file));
         Assert.False(verdict.IsMalicious);
     }
 }

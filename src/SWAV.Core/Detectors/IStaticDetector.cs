@@ -7,5 +7,5 @@ public interface IStaticDetector
 {
     string Name { get; }
 
-    Task<DetectorVerdict> AnalyzeAsync(Sample sample, CancellationToken cancellationToken = default);
+    DetectorVerdict Analyze(Sample sample, CancellationToken cancellationToken = default);
 }

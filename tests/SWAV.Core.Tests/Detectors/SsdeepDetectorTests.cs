@@ -24,7 +24,7 @@ public sealed class SsdeepDetectorTests : IDisposable
     }
 
     [Fact]
-    public async Task Flags_a_near_duplicate_of_a_known_bad()
+    public void Flags_a_near_duplicate_of_a_known_bad()
     {
         var baseContent = Pattern(8000, 1);
         var known = Write("known.bin", baseContent);
@@ -34,12 +34,12 @@ public sealed class SsdeepDetectorTests : IDisposable
         // Same body plus a small tail — a near-duplicate, as a repack/variant would be.
         var variant = Write("variant.bin", [.. baseContent, .. Pattern(120, 2)]);
 
-        var verdict = await new SsdeepDetector(db, similarityThreshold: 50).AnalyzeAsync(new Sample(variant));
+        var verdict = new SsdeepDetector(db, similarityThreshold: 50).Analyze(new Sample(variant));
         Assert.True(verdict.IsMalicious);
     }
 
     [Fact]
-    public async Task Does_not_flag_unrelated_content()
+    public void Does_not_flag_unrelated_content()
     {
         var known = Write("known.bin", Pattern(8000, 1));
         var db = Path.Combine(_dir, "fuzz.txt");
@@ -47,15 +47,15 @@ public sealed class SsdeepDetectorTests : IDisposable
 
         var unrelated = Write("other.bin", Pattern(8000, 999));
 
-        var verdict = await new SsdeepDetector(db, similarityThreshold: 50).AnalyzeAsync(new Sample(unrelated));
+        var verdict = new SsdeepDetector(db, similarityThreshold: 50).Analyze(new Sample(unrelated));
         Assert.False(verdict.IsMalicious);
     }
 
     [Fact]
-    public async Task Empty_database_flags_nothing()
+    public void Empty_database_flags_nothing()
     {
         var file = Write("f.bin", Pattern(8000, 5));
-        var verdict = await new SsdeepDetector(Path.Combine(_dir, "none.txt")).AnalyzeAsync(new Sample(file));
+        var verdict = new SsdeepDetector(Path.Combine(_dir, "none.txt")).Analyze(new Sample(file));
         Assert.False(verdict.IsMalicious);
     }
 }

@@ -2,14 +2,8 @@ using System.Text;
 
 namespace SWAV.Core.Detectors.Static;
 
-/// <summary>
-/// Writes a starter YARA ruleset for <see cref="YaraDetector"/>. Generated at runtime rather than committed,
-/// because the EICAR rule embeds the real EICAR string (built here from base64, so the literal never sits in our
-/// source or repo) — write it under the Defender-excluded <c>data/</c> tree.
-/// </summary>
 public static class YaraRuleset
 {
-    // Canonical EICAR, base64-encoded so the literal bytes never sit contiguously in our assembly.
     private const string EicarBase64 =
         "WDVPIVAlQEFQWzRcUFpYNTQoUF4pN0NDKTd9JEVJQ0FSLVNUQU5EQVJELUFOVElWSVJVUy1URVNULUZJTEUhJEgrSCo=";
 

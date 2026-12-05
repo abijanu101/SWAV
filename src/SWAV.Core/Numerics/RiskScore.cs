@@ -1,4 +1,4 @@
-namespace SWAV.Core.Services;
+namespace SWAV.Core.Numerics;
 
 /// <summary>
 /// Log-odds evidence accumulation shared by the static stage and (eventually) the dynamic stage. The running risk
@@ -9,11 +9,9 @@ namespace SWAV.Core.Services;
 /// </summary>
 public static class RiskScore
 {
-    /// <summary>Neutral prior: a detector reporting this moves the score by nothing.</summary>
     public const double BasePrior = 0.5;
 
     public static double Logit(double p) => Math.Log(Clamp(p) / (1.0 - Clamp(p)));
-
     public static double Sigmoid(double x) => 1.0 / (1.0 + Math.Exp(-x));
 
     /// <summary>The log-likelihood ratio a probabilistic signal contributes, relative to <paramref name="basePrior"/>.

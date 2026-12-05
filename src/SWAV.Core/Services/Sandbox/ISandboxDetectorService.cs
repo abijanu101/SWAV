@@ -1,6 +1,6 @@
 using SWAV.Core.Models;
 
-namespace SWAV.Core.Services;
+namespace SWAV.Core.Services.Sandbox;
 
 /// <summary>Owns and orchestrates all dynamic detectors (sandbox-side logic).</summary>
 public interface ISandboxDetectorService

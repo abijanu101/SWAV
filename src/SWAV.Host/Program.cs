@@ -6,7 +6,9 @@ using SWAV.Core.Detectors;
 using SWAV.Core.Detectors.Static;
 using SWAV.Core.Detectors.Static.Ember;
 using SWAV.Core.Models;
+using SWAV.Core.Network;
 using SWAV.Core.Services;
+using SWAV.Core.Services.Sandbox;
 using SWAV.Generator;
 using SWAV.Generator.Compilation;
 using SWAV.Generator.Generators.Data;
@@ -72,7 +74,7 @@ if (args is ["scan", ..])
     foreach (var entry in present)
     {
         var path = Path.Combine(corpusRoot, entry.Path.Replace('/', Path.DirectorySeparatorChar));
-        var result = await staticDetector.ScanAsync(new Sample(path, entry.Malicious));
+        var result = staticDetector.Scan(new Sample(path, entry.Malicious));
 
         var denied = result.Verdict == Verdict.Deny;
         if (denied)
@@ -150,14 +152,14 @@ if (args is ["staircase", ..])
         ("+ EMBER (scorer)",  "decider", "decider", "decider", "scorer",  [signature, ssdeep, yara, emberScorer]),
     ];
 
-    async Task<(int Tp, int Tn, int Fp, int Fn)> Evaluate(IStaticDetector[] detectors)
+    (int Tp, int Tn, int Fp, int Fn) Evaluate(IStaticDetector[] detectors)
     {
         var svc = new StaticDetectorService(detectors);
         int tp = 0, tn = 0, fp = 0, fn = 0;
         foreach (var entry in present)
         {
             var path = Path.Combine(corpusRoot, entry.Path.Replace('/', Path.DirectorySeparatorChar));
-            var denied = (await svc.ScanAsync(new Sample(path, entry.Malicious))).Verdict == Verdict.Deny;
+            var denied = svc.Scan(new Sample(path, entry.Malicious)).Verdict == Verdict.Deny;
             if (entry.Malicious) { if (denied) tp++; else fn++; }
             else { if (denied) fp++; else tn++; }
         }
@@ -169,7 +171,7 @@ if (args is ["staircase", ..])
     Console.WriteLine("|------|-----------|--------|------|-------|-----|-----|-------------|");
     foreach (var step in steps)
     {
-        var (tp, tn, fp, fn) = await Evaluate(step.Detectors);
+        var (tp, tn, fp, fn) = Evaluate(step.Detectors);
         var fpr = fp + tn > 0 ? fp / (double)(fp + tn) : 0.0;
         var fnr = fn + tp > 0 ? fn / (double)(fn + tp) : 0.0;
         Console.WriteLine($"| {step.Label} | {step.Sig} | {step.Ssd} | {step.Yara} | {step.Ember} | {fpr:F3} | {fnr:F3} | {tp}/{tn}/{fp}/{fn} |");
@@ -178,6 +180,49 @@ if (args is ["staircase", ..])
 
     static int CountDbEntries(string path)
         => File.Exists(path) ? File.ReadLines(path).Count(l => l.Trim() is { Length: > 0 } t && !t.StartsWith('#')) : 0;
+}
+
+// Stub dynamic stage: launch the sandbox, stand up the host listener, and read the runtime's Ready/Heartbeat*3/Done
+// stream — proving the host↔sandbox channel end-to-end before real detectors exist. Needs SWAV.Runtime published
+// self-contained (the vanilla sandbox has no .NET) and the inbound port open in the firewall — see docs/wsb.md.
+if (args is ["dynamic", .. var dynArgs])
+{
+    var runtimeDir = Path.GetFullPath(Path.Combine("artifacts", "runtime"));
+    var toolsDir = Path.GetFullPath(Path.Combine("data", "tools"));   // optional; SandboxInitService skips it if absent
+
+    var runtimeExe = Path.Combine(runtimeDir, SandboxPaths.RuntimeExe);
+    if (!File.Exists(runtimeExe))
+    {
+        Console.WriteLine($"SWAV.Runtime is not published at {runtimeExe}. Publish it self-contained first:");
+        Console.WriteLine($"  dotnet publish src/SWAV.Runtime -c Release -r win-x64 --self-contained -o \"{runtimeDir}\"");
+        return 1;
+    }
+
+    // Sample: an explicit path if given, otherwise a throwaway (the stub runtime ignores the sample anyway).
+    string samplePath;
+    if (dynArgs.Length > 0)
+    {
+        samplePath = Path.GetFullPath(dynArgs[0]);
+        if (!File.Exists(samplePath)) { Console.WriteLine($"Sample not found: {samplePath}"); return 1; }
+    }
+    else
+    {
+        samplePath = Path.Combine(Path.GetTempPath(), "swav-dynamic-stub-sample.bin");
+        File.WriteAllBytes(samplePath, [0x4D, 0x5A, 0x90, 0x00]);   // harmless stand-in bytes
+        Console.WriteLine($"No sample given — using a throwaway at {samplePath}");
+    }
+
+    Console.WriteLine($"Listening on 0.0.0.0:{SandboxProtocol.DefaultPort} (ensure the firewall allows it — see docs/wsb.md)");
+    Console.WriteLine($"Launching sandbox for: {samplePath}\n");
+
+    var sandboxInit = new SandboxInitService(runtimeDir, toolsDir);
+    var dynamicService = new DynamicDetectorService(sandboxInit, acceptTimeout: TimeSpan.FromSeconds(90));
+    var result = dynamicService.Scan(new Sample(samplePath));
+
+    Console.WriteLine($"\n[dynamic] verdict={result.Verdict} score={result.Score:F3}");
+    foreach (var v in result.DetectorVerdicts)
+        Console.WriteLine($"   {v.Detector}: {v.Score:F3}");
+    return 0;
 }
 
 var compiler = new CodeCompiler();

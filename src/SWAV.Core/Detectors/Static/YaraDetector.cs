@@ -30,15 +30,15 @@ public sealed class YaraDetector : IStaticDetector, IDisposable
 
     public string Name => "YARA";
 
-    public Task<DetectorVerdict> AnalyzeAsync(Sample sample, CancellationToken cancellationToken = default)
+    public DetectorVerdict Analyze(Sample sample, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         if (_rules is null || _scanner is null || !File.Exists(sample.Path))
-            return Task.FromResult(DetectorVerdict.Definitive(Name, false));
+            return DetectorVerdict.Definitive(Name, false);
 
         var matches = _scanner.ScanFile(sample.Path, _rules);
-        return Task.FromResult(DetectorVerdict.Definitive(Name, matches.Count > 0));
+        return DetectorVerdict.Definitive(Name, matches.Count > 0);
     }
 
     public void Dispose()

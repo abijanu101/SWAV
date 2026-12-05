@@ -2,8 +2,9 @@ using SWAV.Core.Models;
 
 namespace SWAV.Core.Services;
 
-/// <summary>Manages the sandbox VM and aggregates the verdicts it reports (host-side logic).</summary>
+/// <summary>Host-side dynamic stage: launches the sandbox, consumes the runtime's heartbeat stream, and resolves a
+/// verdict. Synchronous — it is a single sequential loop (only the in-sandbox runtime is concurrent).</summary>
 public interface IDynamicDetectorService
 {
-    Task<ScanResult> ScanAsync(Sample sample, CancellationToken cancellationToken = default);
+    ScanResult Scan(Sample sample, CancellationToken cancellationToken = default);
 }

@@ -17,40 +17,40 @@ public sealed class SignatureDetectorTests : IDisposable
     }
 
     [Fact]
-    public async Task Flags_a_hash_in_the_database()
+    public void Flags_a_hash_in_the_database()
     {
         var file = Write("bad.exe", "malicious content");
         var db = Path.Combine(_dir, "sigs.txt");
         File.WriteAllLines(db, ["# known bad", SignatureDetector.ComputeHash(file)]);
 
-        var verdict = await new SignatureDetector(db).AnalyzeAsync(new Sample(file));
+        var verdict = new SignatureDetector(db).Analyze(new Sample(file));
 
         Assert.True(verdict.IsMalicious);
         Assert.Equal("Signature", verdict.Detector);
     }
 
     [Fact]
-    public async Task Does_not_flag_an_unknown_hash()
+    public void Does_not_flag_an_unknown_hash()
     {
         var file = Write("ok.exe", "benign");
         var db = Path.Combine(_dir, "sigs.txt");
         File.WriteAllLines(db, ["0000000000000000000000000000000000000000000000000000000000000000"]);
 
-        Assert.False((await new SignatureDetector(db).AnalyzeAsync(new Sample(file))).IsMalicious);
+        Assert.False((new SignatureDetector(db).Analyze(new Sample(file))).IsMalicious);
     }
 
     [Fact]
-    public async Task Missing_database_flags_nothing()
+    public void Missing_database_flags_nothing()
     {
         var file = Write("ok.exe", "x");
-        Assert.False((await new SignatureDetector(Path.Combine(_dir, "nope.txt")).AnalyzeAsync(new Sample(file))).IsMalicious);
+        Assert.False((new SignatureDetector(Path.Combine(_dir, "nope.txt")).Analyze(new Sample(file))).IsMalicious);
     }
 
     [Fact]
-    public async Task Missing_file_is_benign()
+    public void Missing_file_is_benign()
     {
-        var verdict = await new SignatureDetector(Path.Combine(_dir, "db.txt"))
-            .AnalyzeAsync(new Sample(Path.Combine(_dir, "ghost.exe")));
+        var verdict = new SignatureDetector(Path.Combine(_dir, "db.txt"))
+            .Analyze(new Sample(Path.Combine(_dir, "ghost.exe")));
         Assert.False(verdict.IsMalicious);
     }
 }

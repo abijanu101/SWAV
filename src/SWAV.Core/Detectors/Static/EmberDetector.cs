@@ -21,14 +21,15 @@ public sealed class EmberDetector(string modelPath, double? deciderThreshold = n
 
     public string Name => "EMBER";
 
-    public async Task<DetectorVerdict> AnalyzeAsync(Sample sample, CancellationToken cancellationToken = default)
+    public DetectorVerdict Analyze(Sample sample, CancellationToken cancellationToken = default)
     {
         if (_model.Value is null || !File.Exists(sample.Path))
             return deciderThreshold is null
                 ? DetectorVerdict.Probabilistic(Name, 0.5)      // abstain: neutral, moves the score by nothing
                 : DetectorVerdict.Definitive(Name, matched: false);
 
-        var bytes = await File.ReadAllBytesAsync(sample.Path, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        var bytes = File.ReadAllBytes(sample.Path);
         var probability = _model.Value.PredictProbability(EmberFeatures.Extract(bytes));
 
         return deciderThreshold is double threshold
