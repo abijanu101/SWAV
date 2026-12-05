@@ -1,3 +1,4 @@
+using SWAV.Core.Detectors.Dynamic;
 using SWAV.Core.Models;
 using SWAV.Core.Network;
 using SWAV.Core.Numerics;
@@ -6,47 +7,71 @@ using SWAV.Core.Services.Sandbox;
 namespace SWAV.Core.Services;
 
 /// <summary>
-/// Host-side dynamic stage. Launches the sandbox, accepts the runtime's connection, then reads its heartbeat stream —
-/// folding the Behavior/Memory scores into a running risk the same log-odds way the static stage does — and decides
-/// the verdict. The host owns the verdict and the stopping: verdicts are never sent over the wire (see docs/wsb.md).
-/// Synchronous; only the in-sandbox runtime is concurrent.
+/// Host-side dynamic stage. Launches the sandbox, accepts the runtime's connection, and reads its heartbeat stream for
+/// liveness only (the guest is a pure sensor). When the run completes it reads the artifacts the guest shipped back to
+/// the mapped diag folder and runs the analysis tools on the host — Hayabusa for behavior now, Volatility for memory
+/// once #3 lands — folding each score into a running risk the same log-odds way the static stage does, then decides the
+/// verdict. The host owns the analysis, the verdict, and the stopping (see docs/wsb.md). Synchronous; only the
+/// in-sandbox runtime is concurrent.
 /// </summary>
 public sealed class DynamicDetectorService(
     ISandboxInitService sandboxInit,
+    BehaviorAnalyzer? behaviorAnalyzer = null,
     int port = SandboxProtocol.DefaultPort,
     TimeSpan? acceptTimeout = null,
     double denyThreshold = 0.8) : IDynamicDetectorService
 {
     private readonly TimeSpan _acceptTimeout = acceptTimeout ?? TimeSpan.FromSeconds(60);
+    private const double StubMemory = 0.1;   // host-side Volatility analysis pending (#3)
 
     public ScanResult Scan(Sample sample, CancellationToken cancellationToken = default)
+        => ScanBatch([sample], cancellationToken)[0];
+
+    /// <summary>
+    /// Run many samples in a single sandbox boot — amortising the ~minute of boot + Sysmon install across the whole
+    /// batch. The runtime runs each staged sample in turn and ships one scoped Sysmon log per sample; the host analyses
+    /// each on its own hardware. Results are returned in the same order as <paramref name="samples"/>.
+    /// </summary>
+    public IReadOnlyList<ScanResult> ScanBatch(IReadOnlyList<Sample> samples, CancellationToken cancellationToken = default)
     {
+        if (samples.Count == 0) return [];
+
         // Listen before launching, so a fast-booting runtime's connection is already queued when we accept.
         using var listener = new SandboxChannelListener(port);
         listener.Start();
-        using var session = sandboxInit.Launch(sample, cancellationToken);
+        using var session = sandboxInit.Launch([.. samples.Select(s => s.Path)], cancellationToken);
 
         if (!listener.AcceptOne(_acceptTimeout))
         {
             Console.WriteLine("[dynamic] runtime never connected within the accept window.");
             PrintRuntimeLog(session);
-            return new ScanResult(sample, Verdict.Allow, [], RiskScore.BasePrior);   // inconclusive: static prior stands
+            // Inconclusive for every sample: the static prior stands.
+            return [.. samples.Select(s => new ScanResult(s, Verdict.Allow, [], RiskScore.BasePrior))];
         }
 
-        var result = ReadAndAggregate(listener, sample, denyThreshold);
+        var telemetry = ReadTelemetry(listener);
         PrintRuntimeLog(session);
-        return result;
+
+        if (!telemetry.CompletedCleanly)
+            Console.WriteLine("[dynamic] run did not complete cleanly — analysing whatever artifacts arrived.");
+
+        // Host-side analysis of the per-sample artifacts the guest shipped to the mapped diag folder.
+        var diag = session.StagingDirectory is { } staging ? Path.Combine(staging, "diag") : null;
+        return [.. samples.Select(sample =>
+        {
+            var stem = Path.GetFileNameWithoutExtension(sample.Path);
+            var behavior = AnalyzeBehavior(diag, stem);
+            double? memory = StubMemory;   // host-side Volatility on the shipped memory dump — #3
+            return Aggregate(sample, behavior, memory, denyThreshold);
+        })];
     }
 
-    /// <summary>
-    /// Read the runtime's message stream to its end (Done, clean close, or watchdog timeout), tracking the latest
-    /// Behavior/Memory scores from heartbeats, then fold them into a risk score via log-odds and decide the verdict.
-    /// Pure of launch/teardown so it can be driven by a simulated guest over loopback in tests.
-    /// </summary>
-    public static ScanResult ReadAndAggregate(SandboxChannelListener listener, Sample sample, double denyThreshold = 0.8)
+    /// <summary>Read the runtime's stream to its end (Done, clean close, or watchdog timeout), tracking liveness and the
+    /// artifact list the guest reported. Pure of launch/teardown so a simulated guest can drive it over loopback.</summary>
+    public static DynamicTelemetry ReadTelemetry(SandboxChannelListener listener)
     {
-        double? behavior = null, memory = null;
         var heartbeats = 0;
+        IReadOnlyList<string> artifacts = [];
 
         while (true)
         {
@@ -58,11 +83,11 @@ public sealed class DynamicDetectorService(
             catch (TimeoutException)
             {
                 Console.WriteLine("[dynamic] watchdog: no frame within the heartbeat window — treating the VM as dead.");
-                break;
+                return new DynamicTelemetry(CompletedCleanly: false, artifacts, heartbeats);
             }
 
             if (message is null)
-                break;   // runtime closed the connection
+                return new DynamicTelemetry(CompletedCleanly: false, artifacts, heartbeats);   // runtime closed early
 
             switch (message.Type)
             {
@@ -71,21 +96,23 @@ public sealed class DynamicDetectorService(
                     break;
                 case SandboxMessageType.Heartbeat:
                     heartbeats++;
-                    behavior = message.BehaviorScore ?? behavior;
-                    memory = message.MemoryScore ?? memory;
-                    Console.WriteLine($"[dynamic] heartbeat #{heartbeats}: behavior={Show(behavior)} memory={Show(memory)} t={message.ElapsedSeconds:F1}s");
+                    Console.WriteLine($"[dynamic] heartbeat #{heartbeats}: {message.Phase ?? "alive"} (t={message.ElapsedSeconds:F1}s)");
                     break;
                 case SandboxMessageType.Error:
                     Console.WriteLine($"[dynamic] runtime error: {message.Detail}");
                     break;
                 case SandboxMessageType.Done:
-                    Console.WriteLine($"[dynamic] runtime done t={message.ElapsedSeconds:F1}s");
-                    goto finished;
+                    artifacts = message.Artifacts ?? [];
+                    Console.WriteLine($"[dynamic] runtime done t={message.ElapsedSeconds:F1}s; artifacts: {(artifacts.Count == 0 ? "none" : string.Join(", ", artifacts))}");
+                    return new DynamicTelemetry(CompletedCleanly: true, artifacts, heartbeats);
             }
         }
-        finished:
+    }
 
-        // Fold the latest dynamic scores into a risk the same way the static stage accumulates soft evidence.
+    /// <summary>Fold the dynamic scores into a risk the same way the static stage accumulates soft evidence, and decide
+    /// the verdict. Pure, so it is unit-tested directly without a sandbox.</summary>
+    public static ScanResult Aggregate(Sample sample, double? behavior, double? memory, double denyThreshold = 0.8)
+    {
         var verdicts = new List<DetectorVerdict>();
         if (behavior is double b) verdicts.Add(DetectorVerdict.Probabilistic("Behavior", b));
         if (memory is double m) verdicts.Add(DetectorVerdict.Probabilistic("Memory", m));
@@ -99,7 +126,22 @@ public sealed class DynamicDetectorService(
         return new ScanResult(sample, verdict, verdicts, score);
     }
 
-    private static string Show(double? score) => score?.ToString("F2") ?? "—";
+    private double? AnalyzeBehavior(string? diagDir, string sampleStem)
+    {
+        if (behaviorAnalyzer is not { IsAvailable: true })
+            return null;
+        if (diagDir is null)
+            return null;
+
+        var scoped = Path.Combine(diagDir, SysmonScopeExporter.ScopedLogFileName(sampleStem));
+        if (!File.Exists(scoped))
+        {
+            Console.WriteLine($"[dynamic] {sampleStem}: no scoped Sysmon log shipped back — behavior unscored.");
+            return null;
+        }
+        Console.WriteLine($"[dynamic] {sampleStem}: analysing behavior...");
+        return behaviorAnalyzer.Analyze(scoped);
+    }
 
     private static void PrintRuntimeLog(SandboxSession session)
     {
@@ -113,3 +155,6 @@ public sealed class DynamicDetectorService(
         Console.WriteLine("---------------------");
     }
 }
+
+/// <summary>What the host learned from the guest's heartbeat stream (liveness only — scores come from the artifacts).</summary>
+public readonly record struct DynamicTelemetry(bool CompletedCleanly, IReadOnlyList<string> Artifacts, int Heartbeats);

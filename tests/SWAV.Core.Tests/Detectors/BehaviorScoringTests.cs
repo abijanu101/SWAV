@@ -16,6 +16,16 @@ public sealed class BehaviorScoringTests
     }
 
     [Fact]
+    public void Informational_hits_are_ignored_as_timeline_noise()
+    {
+        // Only informational hits -> baseline (they are not threats).
+        Assert.Equal(BehaviorScoring.NoDetections, BehaviorScoring.Score([SigmaLevel.Informational, SigmaLevel.Informational]));
+        // Informational never raises the score above the real signal.
+        Assert.Equal(BehaviorScoring.Weight(SigmaLevel.Low),
+            BehaviorScoring.Score([SigmaLevel.Informational, SigmaLevel.Low]));
+    }
+
+    [Fact]
     public void Weights_rise_with_severity_and_stay_in_the_open_unit_interval()
     {
         SigmaLevel[] ascending = [SigmaLevel.Informational, SigmaLevel.Low, SigmaLevel.Medium, SigmaLevel.High, SigmaLevel.Critical];

@@ -1,3 +1,4 @@
+using SWAV.Core.Detectors.Dynamic;
 using SWAV.Core.Network;
 using SWAV.Runtime;
 
@@ -28,11 +29,25 @@ try
         return 1;
     }
 
-    var samplePath = args.Length > 0 ? args[0] : null;
-    Log($"sample: {samplePath ?? "(none passed)"}");
+    // Run every sample staged into the mapped sample folder (one per file). A single-sample run is a folder of one;
+    // a batch is a folder of many — same loop, one boot. The host correlates each by file stem.
+    var samplePaths = Directory.Exists(SandboxPaths.Sample)
+        ? Directory.GetFiles(SandboxPaths.Sample, "*.exe").OrderBy(p => p).ToArray()
+        : [];
+    Log($"samples staged: {samplePaths.Length}");
+
+    // Capture the Sysmon subtree log for the host when Sysmon is installed; the host runs Hayabusa on it.
+    var sysmonInstalled = File.Exists(Path.Combine(SandboxPaths.Tools, "sysmon", "Sysmon64.exe"));
+    var exporter = sysmonInstalled ? new SysmonScopeExporter(SandboxPaths.Out, Log) : null;
+    Log($"behavior capture: {(exporter is null ? "off (Sysmon not mapped)" : "Sysmon subtree export")}");
+
+    // Capture a full RAM image at the end of the run when WinPmem is mapped; the host analyses it with Volatility.
+    var winpmemExe = Path.Combine(SandboxPaths.Tools, "winpmem", "winpmem_mini_x64.exe");
+    var dumper = File.Exists(winpmemExe) ? new MemoryDumper(SandboxPaths.Out, winpmemExe, Log) : null;
+    Log($"memory capture: {(dumper is null ? "off (WinPmem not mapped)" : "WinPmem full RAM image")}");
 
     using var channel = new TcpSandboxChannel(host, SandboxProtocol.DefaultPort);
-    await new SwavRuntime(channel, Log).RunAsync(samplePath);
+    await new SwavRuntime(channel, Log, exporter, dumper).RunAsync(samplePaths);
     Log("runtime finished cleanly");
     return 0;
 }

@@ -21,25 +21,23 @@ public sealed class MessageFramerTests
     }
 
     [Fact]
-    public void Round_trips_a_heartbeat_with_scores()
+    public void Round_trips_a_heartbeat_with_a_phase()
     {
-        var result = RoundTrip(SandboxMessage.Heartbeat(behaviorScore: 0.7, memoryScore: 0.3, elapsedSeconds: 42.5));
+        var result = RoundTrip(SandboxMessage.Heartbeat(elapsedSeconds: 42.5, phase: "capturing behavior log"));
 
         Assert.Equal(SandboxMessageType.Heartbeat, result!.Type);
-        Assert.Equal(0.7, result.BehaviorScore);
-        Assert.Equal(0.3, result.MemoryScore);
         Assert.Equal(42.5, result.ElapsedSeconds);
+        Assert.Equal("capturing behavior log", result.Phase);
         Assert.Null(result.Detail);
     }
 
     [Fact]
-    public void Heartbeat_preserves_null_scores_as_not_yet_measured()
+    public void Heartbeat_phase_is_optional()
     {
-        // null (no measurement yet) must survive the wire distinct from 0.0.
-        var result = RoundTrip(SandboxMessage.Heartbeat(behaviorScore: null, memoryScore: 0.5, elapsedSeconds: 3));
+        var result = RoundTrip(SandboxMessage.Heartbeat(elapsedSeconds: 3));
 
-        Assert.Null(result!.BehaviorScore);
-        Assert.Equal(0.5, result.MemoryScore);
+        Assert.Equal(SandboxMessageType.Heartbeat, result!.Type);
+        Assert.Null(result.Phase);
     }
 
     [Fact]
@@ -52,12 +50,13 @@ public sealed class MessageFramerTests
     }
 
     [Fact]
-    public void Round_trips_a_done_message()
+    public void Round_trips_a_done_message_with_its_artifact_list()
     {
-        var result = RoundTrip(SandboxMessage.Done(elapsedSeconds: 90));
+        var result = RoundTrip(SandboxMessage.Done(elapsedSeconds: 90, artifacts: ["sysmon-scoped.evtx", "memory.dmp"]));
 
         Assert.Equal(SandboxMessageType.Done, result!.Type);
         Assert.Equal(90, result.ElapsedSeconds);
+        Assert.Equal(["sysmon-scoped.evtx", "memory.dmp"], result.Artifacts);
     }
 
     [Fact]
@@ -65,13 +64,13 @@ public sealed class MessageFramerTests
     {
         using var stream = new MemoryStream();
         MessageFramer.Write(stream, SandboxMessage.Ready());
-        MessageFramer.Write(stream, SandboxMessage.Heartbeat(0.1, 0.2, 1));
+        MessageFramer.Write(stream, SandboxMessage.Heartbeat(1, "running sample"));
         MessageFramer.Write(stream, SandboxMessage.Done(2));
         stream.Position = 0;
 
         Assert.Equal(SandboxMessageType.Ready, MessageFramer.Read(stream)!.Type);
         var beat = MessageFramer.Read(stream);
-        Assert.Equal(0.1, beat!.BehaviorScore);
+        Assert.Equal("running sample", beat!.Phase);
         Assert.Equal(SandboxMessageType.Done, MessageFramer.Read(stream)!.Type);
     }
 
@@ -97,7 +96,7 @@ public sealed class MessageFramerTests
     public void Truncated_frame_throws()
     {
         using var full = new MemoryStream();
-        MessageFramer.Write(full, SandboxMessage.Heartbeat(0.9, 0.9, 10));
+        MessageFramer.Write(full, SandboxMessage.Heartbeat(10, "running sample"));
 
         // Keep the length prefix but drop the back half of the payload.
         var bytes = full.ToArray();

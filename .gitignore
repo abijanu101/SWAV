@@ -9,6 +9,7 @@ data/signatures/fuzzy.txt
 # The Sysmon config (data/tools/sysmon-config.xml) is ours and stays tracked.
 data/tools/sysmon/
 data/tools/hayabusa/
+data/tools/winpmem/
 
 
 ## A streamlined .gitignore for modern .NET projects

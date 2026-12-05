@@ -1,5 +1,4 @@
 using System.Xml.Linq;
-using SWAV.Core.Models;
 using SWAV.Core.Network;
 using SWAV.Core.Services.Sandbox;
 
@@ -18,12 +17,15 @@ public sealed class SandboxInitServiceTests : IDisposable
     }
 
     [Fact]
-    public void Boot_script_launches_the_runtime_with_the_sample_path()
+    public void Boot_script_installs_sysmon_then_launches_the_runtime()
     {
-        var script = SandboxInitService.BuildBootScript("packed_03.exe");
+        // The runtime takes no sample argument — it enumerates the mapped sample folder itself (one run per file).
+        var script = SandboxInitService.BuildBootScript();
 
         Assert.Contains($@"{SandboxPaths.Runtime}\{SandboxPaths.RuntimeExe}", script);
-        Assert.Contains($@"{SandboxPaths.Sample}\packed_03.exe", script);
+        // Sysmon is installed (guarded by `if exist`) before the runtime so it is capturing when the sample runs.
+        Assert.Contains($@"{SandboxPaths.Tools}\sysmon\Sysmon64.exe", script);
+        Assert.Contains("-accepteula -i", script);
     }
 
     [Fact]
@@ -64,24 +66,26 @@ public sealed class SandboxInitServiceTests : IDisposable
     }
 
     [Fact]
-    public void Prepare_launch_stages_the_sample_and_writes_the_artifacts()
+    public void Prepare_launch_stages_the_samples_and_writes_the_artifacts()
     {
-        var samplePath = Path.Combine(_dir, "sxpacked_01.exe");
-        File.WriteAllBytes(samplePath, [1, 2, 3, 4]);
+        var sampleA = Path.Combine(_dir, "sxpacked_01.exe");
+        var sampleB = Path.Combine(_dir, "benign_02.exe");
+        File.WriteAllBytes(sampleA, [1, 2, 3, 4]);
+        File.WriteAllBytes(sampleB, [5, 6, 7, 8]);
 
         // runtime/tools dirs intentionally absent -> they should be skipped, not crash.
         var service = new SandboxInitService(
             runtimeDirectory: Path.Combine(_dir, "nonexistent-runtime"),
             toolsDirectory: Path.Combine(_dir, "nonexistent-tools"));
 
-        var plan = service.PrepareLaunch(new Sample(samplePath, IsMalicious: true));
+        var plan = service.PrepareLaunch([sampleA, sampleB]);
         _toClean.Add(plan.StagingDirectory);
 
-        // sample copied in
+        // every sample copied in (a batch is just a folder of many)
         Assert.True(File.Exists(Path.Combine(plan.StagingDirectory, "sample", "sxpacked_01.exe")));
-        // boot.cmd written and references the sample
-        var boot = File.ReadAllText(Path.Combine(plan.StagingDirectory, "control", "boot.cmd"));
-        Assert.Contains("sxpacked_01.exe", boot);
+        Assert.True(File.Exists(Path.Combine(plan.StagingDirectory, "sample", "benign_02.exe")));
+        // boot.cmd written (the runtime enumerates the sample folder, so no sample name appears here)
+        Assert.True(File.Exists(Path.Combine(plan.StagingDirectory, "control", "boot.cmd")));
         // .wsb written and valid; maps exactly the three present dirs (sample + control + diag), runtime/tools skipped
         Assert.True(File.Exists(plan.WsbPath));
         var folders = XDocument.Load(plan.WsbPath).Descendants("MappedFolder").ToList();

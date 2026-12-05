@@ -4,12 +4,53 @@ using SWAV.Core.Services;
 
 namespace SWAV.Core.Tests.Services;
 
-// Drives DynamicDetectorService.ReadAndAggregate over a real loopback channel with a simulated guest, so the
-// host-side read/aggregate/verdict logic is exercised without a sandbox. The guest runs on a background thread
-// because both sides block (see SandboxChannelTests).
 public sealed class DynamicDetectorServiceTests
 {
     private static readonly Sample Sample = new("sample.bin");
+
+    // ---- Aggregate: pure log-odds folding of the host-computed scores ----------------------------------------
+
+    [Fact]
+    public void Aggregate_denies_when_folded_scores_cross_the_threshold()
+    {
+        var result = DynamicDetectorService.Aggregate(Sample, behavior: 0.8, memory: 0.6, denyThreshold: 0.8);
+
+        Assert.Equal(Verdict.Deny, result.Verdict);
+        Assert.Equal(0.8, result.DetectorVerdicts.Single(v => v.Detector == "Behavior").Score);
+        Assert.Equal(0.6, result.DetectorVerdicts.Single(v => v.Detector == "Memory").Score);
+    }
+
+    [Fact]
+    public void Aggregate_allows_when_scores_stay_low()
+    {
+        var result = DynamicDetectorService.Aggregate(Sample, behavior: 0.1, memory: 0.1, denyThreshold: 0.8);
+
+        Assert.Equal(Verdict.Allow, result.Verdict);
+        Assert.True(result.Score < 0.8);
+    }
+
+    [Fact]
+    public void Aggregate_uses_only_the_scores_that_are_present()
+    {
+        var behaviorOnly = DynamicDetectorService.Aggregate(Sample, behavior: 0.9, memory: null, denyThreshold: 0.8);
+        Assert.Single(behaviorOnly.DetectorVerdicts);
+        Assert.Equal("Behavior", behaviorOnly.DetectorVerdicts[0].Detector);
+
+        var memoryOnly = DynamicDetectorService.Aggregate(Sample, behavior: null, memory: 0.2, denyThreshold: 0.8);
+        Assert.Single(memoryOnly.DetectorVerdicts);
+        Assert.Equal("Memory", memoryOnly.DetectorVerdicts[0].Detector);
+    }
+
+    [Fact]
+    public void Aggregate_with_no_scores_leaves_the_base_prior_and_allows()
+    {
+        var result = DynamicDetectorService.Aggregate(Sample, behavior: null, memory: null, denyThreshold: 0.8);
+
+        Assert.Empty(result.DetectorVerdicts);
+        Assert.Equal(Verdict.Allow, result.Verdict);
+    }
+
+    // ---- ReadTelemetry: liveness + artifact list from the guest's stream (driven over loopback) --------------
 
     private static Thread StartGuest(int port, Action<ISandboxChannel> script)
     {
@@ -23,76 +64,46 @@ public sealed class DynamicDetectorServiceTests
         return thread;
     }
 
-    private static ScanResult Run(Action<ISandboxChannel> guestScript, double denyThreshold = 0.8)
+    private static DynamicTelemetry ReadFrom(Action<ISandboxChannel> guestScript)
     {
         using var host = new SandboxChannelListener(port: 0);
         host.Start();
         var guest = StartGuest(host.Port, guestScript);
 
         Assert.True(host.AcceptOne(TimeSpan.FromSeconds(5)));
-        var result = DynamicDetectorService.ReadAndAggregate(host, Sample, denyThreshold);
+        var telemetry = DynamicDetectorService.ReadTelemetry(host);
 
         Assert.True(guest.Join(TimeSpan.FromSeconds(5)));
-        return result;
+        return telemetry;
     }
 
     [Fact]
-    public void Rising_heartbeats_keep_the_latest_scores_and_deny_when_they_cross_the_threshold()
+    public void ReadTelemetry_reports_clean_completion_with_the_artifact_list()
     {
-        var result = Run(g =>
+        var telemetry = ReadFrom(g =>
         {
             g.Send(SandboxMessage.Ready());
-            g.Send(SandboxMessage.Heartbeat(0.2, 0.1, 3));
-            g.Send(SandboxMessage.Heartbeat(0.5, 0.3, 6));
-            g.Send(SandboxMessage.Heartbeat(0.8, 0.6, 9));
-            g.Send(SandboxMessage.Done(9));
+            g.Send(SandboxMessage.Heartbeat(3, "running sample"));
+            g.Send(SandboxMessage.Heartbeat(6, "capturing behavior log"));
+            g.Send(SandboxMessage.Done(9, ["sysmon-scoped.evtx"]));
         });
 
-        Assert.Equal(Verdict.Deny, result.Verdict);                 // 0.8 + 0.6 folded in log-odds clears 0.8
-        Assert.Equal(2, result.DetectorVerdicts.Count);
-        Assert.Equal(0.8, result.DetectorVerdicts.Single(v => v.Detector == "Behavior").Score);
-        Assert.Equal(0.6, result.DetectorVerdicts.Single(v => v.Detector == "Memory").Score);
+        Assert.True(telemetry.CompletedCleanly);
+        Assert.Equal(2, telemetry.Heartbeats);
+        Assert.Equal(["sysmon-scoped.evtx"], telemetry.Artifacts);
     }
 
     [Fact]
-    public void Low_scores_stay_below_the_threshold_and_allow()
+    public void ReadTelemetry_flags_an_unclean_close_with_no_done()
     {
-        var result = Run(g =>
+        var telemetry = ReadFrom(g =>
         {
             g.Send(SandboxMessage.Ready());
-            g.Send(SandboxMessage.Heartbeat(0.1, 0.1, 3));
-            g.Send(SandboxMessage.Done(3));
+            g.Send(SandboxMessage.Heartbeat(3, "running sample"));
+            // guest disconnects without a Done
         });
 
-        Assert.Equal(Verdict.Allow, result.Verdict);
-        Assert.True(result.Score < 0.8);
-    }
-
-    [Fact]
-    public void A_heartbeat_with_no_scores_carries_the_previous_ones_forward()
-    {
-        var result = Run(g =>
-        {
-            g.Send(SandboxMessage.Ready());
-            g.Send(SandboxMessage.Heartbeat(0.9, 0.9, 3));
-            g.Send(SandboxMessage.Heartbeat(null, null, 6));   // detector hasn't re-measured yet
-            g.Send(SandboxMessage.Done(6));
-        });
-
-        Assert.Equal(0.9, result.DetectorVerdicts.Single(v => v.Detector == "Behavior").Score);
-        Assert.Equal(0.9, result.DetectorVerdicts.Single(v => v.Detector == "Memory").Score);
-    }
-
-    [Fact]
-    public void No_heartbeats_means_no_dynamic_evidence_and_the_base_prior_stands()
-    {
-        var result = Run(g =>
-        {
-            g.Send(SandboxMessage.Ready());
-            g.Send(SandboxMessage.Done(1));
-        });
-
-        Assert.Empty(result.DetectorVerdicts);
-        Assert.Equal(Verdict.Allow, result.Verdict);
+        Assert.False(telemetry.CompletedCleanly);
+        Assert.Empty(telemetry.Artifacts);
     }
 }

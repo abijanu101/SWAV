@@ -32,9 +32,10 @@ function Write-Warn2($msg){ Write-Host "[!]  $msg" -ForegroundColor Yellow }
 $toolsDir   = Join-Path $PSScriptRoot 'data/tools'
 $sysmonDir  = Join-Path $toolsDir 'sysmon'
 $hayabusaDir = Join-Path $toolsDir 'hayabusa'
+$winpmemDir = Join-Path $toolsDir 'winpmem'
 $ua = 'SWAV-setup'   # GitHub requires a User-Agent; keep it generic (no personal info)
 
-New-Item -ItemType Directory -Force -Path $toolsDir, $sysmonDir, $hayabusaDir | Out-Null
+New-Item -ItemType Directory -Force -Path $toolsDir, $sysmonDir, $hayabusaDir, $winpmemDir | Out-Null
 
 # ---------------------------------------------------------------------------
 # Sysmon
@@ -91,6 +92,34 @@ if ((Test-Path $hayabusaExe) -and -not $Force) {
         }
     } finally {
         if (Test-Path $tmp) { Remove-Item $tmp -Force }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# WinPmem (memory acquisition — the guest ships a full RAM image the host analyses with Volatility)
+# A single standalone exe: the kernel driver is embedded and self-loaded at run time. Whether that driver loads
+# inside Windows Sandbox is the open question the memory stage must validate — see docs/wsb.md.
+# ---------------------------------------------------------------------------
+Write-Step 'WinPmem'
+$winpmemExe = Join-Path $winpmemDir 'winpmem_mini_x64.exe'
+if ((Test-Path $winpmemExe) -and -not $Force) {
+    Write-Ok "WinPmem already present ($winpmemExe)"
+} else {
+    try {
+        Write-Host '     Querying WinPmem releases (Velocidex) ...'
+        # /releases (not /latest): the current win-x64 mini build ships in a pre-release, which /latest omits.
+        $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/Velocidex/WinPmem/releases' -UserAgent $ua
+        # Member enumeration flattens .assets across every release; take the newest win-x64 mini build.
+        $asset = $releases.assets | Where-Object { $_.name -match 'winpmem_mini_x64.*\.exe$' } | Select-Object -First 1
+        if (-not $asset) { throw 'No winpmem_mini_x64 .exe asset found in any WinPmem release.' }
+
+        Write-Host "     Downloading $($asset.name) ..."
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $winpmemExe -UserAgent $ua
+        if (Test-Path $winpmemExe) { Write-Ok "WinPmem -> $winpmemExe" }
+        else { Write-Warn2 "WinPmem download reported success but $winpmemExe is missing." }
+    } catch {
+        Write-Warn2 "WinPmem download failed: $($_.Exception.Message)"
+        Write-Warn2 'Memory stage will be skipped until winpmem_mini_x64.exe is present under data/tools/winpmem/.'
     }
 }
 

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using SWAV.Core.Detectors;
+using SWAV.Core.Detectors.Dynamic;
 using SWAV.Core.Detectors.Static;
 using SWAV.Core.Detectors.Static.Ember;
 using SWAV.Core.Models;
@@ -199,47 +200,88 @@ if (args is ["dynamic", .. var dynArgs])
         return 1;
     }
 
-    // Pick the sample: an explicit path if given, else the first benign corpus sample (which has retained source).
-    string? chosen;
-    if (dynArgs.Length > 0)
+    // Opt-in batching: `dynamic --batch` runs many samples in ONE sandbox boot (amortising the ~minute of boot +
+    // Sysmon install). Without it, a single sample runs the same code path (a batch of one). Explicit paths may follow
+    // either form; with --batch and no paths, the whole publishable corpus is run.
+    var batch = dynArgs is ["--batch", ..];
+    var paths = batch ? dynArgs[1..] : dynArgs;
+
+    // Resolve the selections to run: (source path on host, ground-truth label if known).
+    List<(string Path, bool? Malicious)> selections;
+    if (paths.Length > 0)
     {
-        chosen = Path.GetFullPath(dynArgs[0]);
-        if (!File.Exists(chosen)) { Console.WriteLine($"Sample not found: {chosen}"); return 1; }
+        selections = [];
+        foreach (var a in paths)
+        {
+            var p = Path.GetFullPath(a);
+            if (!File.Exists(p)) { Console.WriteLine($"Sample not found: {p}"); return 1; }
+            selections.Add((p, LookupCorpusLabel(p)));
+        }
+    }
+    else if (batch)
+    {
+        selections = GatherPublishableCorpus();
+        if (selections.Count == 0)
+        {
+            Console.WriteLine("No publishable corpus samples found (need managed samples with retained .cs). Generate the corpus first:");
+            Console.WriteLine("  dotnet run --project src/SWAV.Host");
+            return 1;
+        }
+        Console.WriteLine($"Batch over {selections.Count} corpus sample(s) — each published self-contained (a few seconds + ~70MB temp apiece).");
     }
     else
     {
-        chosen = PickBenignCorpusSample();
-        if (chosen is null)
+        var benign = PickBenignCorpusSample();
+        if (benign is null)
         {
             Console.WriteLine("No sample given and no benign corpus sample found. Generate the corpus first:");
             Console.WriteLine("  dotnet run --project src/SWAV.Host");
             return 1;
         }
-        Console.WriteLine($"No sample given — using a benign corpus sample: {chosen}");
+        Console.WriteLine($"No sample given — using a benign corpus sample: {benign}");
+        selections = [(benign, false)];
     }
 
-    // The vanilla sandbox has no .NET, so a managed corpus sample (its source retained as <stem>.cs) is republished
-    // self-contained before the run. A real native PE (no sibling source) is used as-is. One full publish per run —
-    // slow, but simple; see docs/wsb.md. Published outputs are thrown away after the run.
-    var sourcePath = Path.ChangeExtension(chosen, ".cs");
-    string samplePath = chosen;
-    if (File.Exists(sourcePath))
+    // The vanilla sandbox has no .NET, so a managed sample (its source retained as <stem>.cs) is republished
+    // self-contained — named after its stem so each sample's exe and scoped log stay distinct. A real native PE (no
+    // sibling source) is used as-is. One full publish per managed sample; outputs are thrown away after the run.
+    Console.WriteLine("Preparing samples...");
+    var samples = new List<Sample>();
+    foreach (var (path, malicious) in selections)
     {
-        Console.WriteLine($"Publishing {Path.GetFileName(chosen)} self-contained (this takes a bit)...");
-        samplePath = PublishSampleSelfContained(sourcePath);
-        Console.WriteLine($"  -> {samplePath}");
+        var sourcePath = Path.ChangeExtension(path, ".cs");
+        var runnable = File.Exists(sourcePath) ? PublishSampleSelfContained(sourcePath) : path;
+        samples.Add(new Sample(runnable, malicious));
+        Console.WriteLine($"  {Path.GetFileNameWithoutExtension(path)} -> {Path.GetFileName(runnable)}");
     }
 
-    Console.WriteLine($"Listening on 0.0.0.0:{SandboxProtocol.DefaultPort} (ensure the firewall allows it — see docs/wsb.md)");
-    Console.WriteLine($"Launching sandbox for: {samplePath}\n");
+    // Behavior analysis runs on the host (not the VM): Hayabusa over the scoped Sysmon log the guest ships back.
+    var hayabusaDir = Path.Combine(toolsDir, "hayabusa");
+    var behaviorAnalyzer = new BehaviorAnalyzer(hayabusaDir, Console.WriteLine);
+    if (!behaviorAnalyzer.IsAvailable)
+        Console.WriteLine($"Note: Hayabusa not found under {hayabusaDir} — behavior will be unscored. Run ./setup-tools.ps1.");
 
+    Console.WriteLine($"\nListening on 0.0.0.0:{SandboxProtocol.DefaultPort} (ensure the firewall allows it — see docs/wsb.md)");
+    Console.WriteLine($"Launching one sandbox for {samples.Count} sample(s)...\n");
+
+    // Generous accept window: a cold sandbox boot + Sysmon driver install + the self-contained sample's first-run
+    // extraction can take a few minutes before the runtime connects, and the boot time is highly variable — a window
+    // that is too short costs a whole wasted run, so err long. The watchdog takes over once connected.
     var sandboxInit = new SandboxInitService(runtimeDir, toolsDir);
-    var dynamicService = new DynamicDetectorService(sandboxInit, acceptTimeout: TimeSpan.FromSeconds(90));
-    var result = dynamicService.Scan(new Sample(samplePath));
+    var dynamicService = new DynamicDetectorService(sandboxInit, behaviorAnalyzer, acceptTimeout: TimeSpan.FromMinutes(5));
+    var results = dynamicService.ScanBatch(samples);
 
-    Console.WriteLine($"\n[dynamic] verdict={result.Verdict} score={result.Score:F3}");
-    foreach (var v in result.DetectorVerdicts)
-        Console.WriteLine($"   {v.Detector}: {v.Score:F3}");
+    if (batch)
+    {
+        PrintBatchResults(results);
+    }
+    else
+    {
+        var result = results[0];
+        Console.WriteLine($"\n[dynamic] verdict={result.Verdict} score={result.Score:F3}");
+        foreach (var v in result.DetectorVerdicts)
+            Console.WriteLine($"   {v.Detector}: {v.Score:F3}");
+    }
     return 0;
 }
 
@@ -319,22 +361,24 @@ static string? PickBenignCorpusSample()
 }
 
 // Republish a retained sample source as a self-contained, single-file win-x64 exe that needs no .NET in the sandbox.
-// One full publish per run — deliberately simple over fast; see docs/wsb.md. Returns the published exe's path.
+// Named after the source stem so a batch's exes (and their scoped logs) stay distinct. One full publish per sample —
+// deliberately simple over fast; see docs/wsb.md. Returns the published exe's path.
 static string PublishSampleSelfContained(string sourcePath)
 {
+    var stem = Path.GetFileNameWithoutExtension(sourcePath);
     var work = Directory.CreateTempSubdirectory("swav-sc-").FullName;
     var projDir = Path.Combine(work, "proj");
     Directory.CreateDirectory(projDir);
     File.Copy(sourcePath, Path.Combine(projDir, "Program.cs"));
 
-    // Mirror how CodeCompiler built it: explicit usings (no implicit), nullable on. Output name fixed to "sample".
+    // Mirror how CodeCompiler built it: explicit usings (no implicit), nullable on. Output name = the sample stem.
     File.WriteAllText(Path.Combine(projDir, "sample.csproj"),
-        """
+        $$"""
         <Project Sdk="Microsoft.NET.Sdk">
           <PropertyGroup>
             <OutputType>Exe</OutputType>
             <TargetFramework>net10.0</TargetFramework>
-            <AssemblyName>sample</AssemblyName>
+            <AssemblyName>{{stem}}</AssemblyName>
             <Nullable>enable</Nullable>
             <ImplicitUsings>disable</ImplicitUsings>
           </PropertyGroup>
@@ -354,9 +398,63 @@ static string PublishSampleSelfContained(string sourcePath)
     using var process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start dotnet publish.");
     process.WaitForExit();
     if (process.ExitCode != 0)
-        throw new InvalidOperationException($"Self-contained publish failed (exit {process.ExitCode}).");
+        throw new InvalidOperationException($"Self-contained publish failed for {stem} (exit {process.ExitCode}).");
 
-    return Path.Combine(outDir, "sample.exe");
+    return Path.Combine(outDir, stem + ".exe");
+}
+
+// All corpus samples that can run in the sandbox (managed, with retained .cs source), with their ground-truth labels.
+static List<(string Path, bool? Malicious)> GatherPublishableCorpus()
+{
+    var corpusRoot = Path.GetFullPath(Path.Combine("data", "generated"));
+    var manifestPath = Path.Combine(corpusRoot, "manifest.json");
+    if (!File.Exists(manifestPath))
+        return [];
+
+    var entries = JsonSerializer.Deserialize<List<ManifestEntry>>(File.ReadAllText(manifestPath)) ?? [];
+    return [.. entries
+        .Select(e => (Path: Path.Combine(corpusRoot, e.Path.Replace('/', Path.DirectorySeparatorChar)), e.Malicious))
+        .Where(x => File.Exists(x.Path) && File.Exists(Path.ChangeExtension(x.Path, ".cs")))
+        .Select(x => (x.Path, (bool?)x.Malicious))];
+}
+
+// Ground-truth label for an explicit sample path, looked up in the manifest by file name; null if unknown.
+static bool? LookupCorpusLabel(string exePath)
+{
+    var manifestPath = Path.GetFullPath(Path.Combine("data", "generated", "manifest.json"));
+    if (!File.Exists(manifestPath))
+        return null;
+    var entries = JsonSerializer.Deserialize<List<ManifestEntry>>(File.ReadAllText(manifestPath)) ?? [];
+    var name = Path.GetFileName(exePath);
+    return entries.FirstOrDefault(e => Path.GetFileName(e.Path) == name)?.Malicious;
+}
+
+// Per-sample results table plus a labelled confusion summary (for the dynamic batch).
+static void PrintBatchResults(IReadOnlyList<ScanResult> results)
+{
+    Console.WriteLine("\n=== Dynamic batch results ===");
+    Console.WriteLine("| Sample | Label | Behavior | Memory | Score | Verdict |");
+    Console.WriteLine("|--------|-------|----------|--------|-------|---------|");
+    foreach (var r in results)
+    {
+        var stem = Path.GetFileNameWithoutExtension(r.Sample.Path);
+        var label = r.Sample.IsMalicious is bool m ? (m ? "malicious" : "benign") : "?";
+        var beh = r.DetectorVerdicts.FirstOrDefault(v => v.Detector == "Behavior")?.Score;
+        var mem = r.DetectorVerdicts.FirstOrDefault(v => v.Detector == "Memory")?.Score;
+        Console.WriteLine($"| {stem} | {label} | {beh?.ToString("F2") ?? "-"} | {mem?.ToString("F2") ?? "-"} | {r.Score:F3} | {r.Verdict} |");
+    }
+
+    var labelled = results.Where(r => r.Sample.IsMalicious is not null).ToList();
+    if (labelled.Count == 0)
+        return;
+    int tp = 0, tn = 0, fp = 0, fn = 0;
+    foreach (var r in labelled)
+    {
+        var deny = r.Verdict == Verdict.Deny;
+        if (r.Sample.IsMalicious!.Value) { if (deny) tp++; else fn++; }
+        else { if (deny) fp++; else tn++; }
+    }
+    Console.WriteLine($"\nDynamic verdict over {labelled.Count} labelled sample(s): TP={tp} TN={tn} FP={fp} FN={fn}");
 }
 
 internal sealed record ManifestEntry(

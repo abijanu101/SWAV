@@ -28,8 +28,8 @@ public sealed class SandboxChannelTests
         var guest = StartGuest(host.Port, g =>
         {
             g.Send(SandboxMessage.Ready());
-            g.Send(SandboxMessage.Heartbeat(0.6, 0.4, 3));
-            g.Send(SandboxMessage.Done(9));
+            g.Send(SandboxMessage.Heartbeat(3, "running sample"));
+            g.Send(SandboxMessage.Done(9, ["sysmon-scoped.evtx"]));
         });
 
         Assert.True(host.AcceptOne(TimeSpan.FromSeconds(5)));
@@ -37,10 +37,11 @@ public sealed class SandboxChannelTests
 
         var beat = host.Receive();
         Assert.Equal(SandboxMessageType.Heartbeat, beat!.Type);
-        Assert.Equal(0.6, beat.BehaviorScore);
-        Assert.Equal(0.4, beat.MemoryScore);
+        Assert.Equal("running sample", beat.Phase);
 
-        Assert.Equal(SandboxMessageType.Done, host.Receive()!.Type);
+        var done = host.Receive();
+        Assert.Equal(SandboxMessageType.Done, done!.Type);
+        Assert.Equal(["sysmon-scoped.evtx"], done.Artifacts);
 
         Assert.True(guest.Join(TimeSpan.FromSeconds(5)));
     }

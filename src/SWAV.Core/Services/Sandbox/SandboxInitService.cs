@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Xml.Linq;
-using SWAV.Core.Models;
 using SWAV.Core.Network;
 
 namespace SWAV.Core.Services.Sandbox;
@@ -15,9 +14,9 @@ namespace SWAV.Core.Services.Sandbox;
 public sealed class SandboxInitService(string runtimeDirectory, string toolsDirectory, int memoryMb = 4096)
     : ISandboxInitService
 {
-    public SandboxSession Launch(Sample sample, CancellationToken cancellationToken = default)
+    public SandboxSession Launch(IReadOnlyList<string> sampleExePaths, CancellationToken cancellationToken = default)
     {
-        var plan = PrepareLaunch(sample);
+        var plan = PrepareLaunch(sampleExePaths);
         var launcher = Process.Start(new ProcessStartInfo
         {
             FileName = "WindowsSandbox.exe",
@@ -29,21 +28,21 @@ public sealed class SandboxInitService(string runtimeDirectory, string toolsDire
 
     /// <summary>
     /// Everything <see cref="Launch"/> does except starting the process: create a staging directory, copy the sample
-    /// in, write <c>boot.cmd</c> and a writable diag folder, and write the <c>.wsb</c>. Separated out so a test can
-    /// verify the generated artifacts without launching a sandbox.
+    /// executables in, write <c>boot.cmd</c> and a writable diag folder, and write the <c>.wsb</c>. Separated out so a
+    /// test can verify the generated artifacts without launching a sandbox.
     /// </summary>
-    public SandboxLaunchPlan PrepareLaunch(Sample sample)
+    public SandboxLaunchPlan PrepareLaunch(IReadOnlyList<string> sampleExePaths)
     {
         var staging = Directory.CreateTempSubdirectory("swav_wsb_").FullName;
 
         var sampleDir = Path.Combine(staging, "sample");
         Directory.CreateDirectory(sampleDir);
-        var sampleName = Path.GetFileName(sample.Path);
-        File.Copy(sample.Path, Path.Combine(sampleDir, sampleName));
+        foreach (var exe in sampleExePaths)
+            File.Copy(exe, Path.Combine(sampleDir, Path.GetFileName(exe)));
 
         var controlDir = Path.Combine(staging, "control");
         Directory.CreateDirectory(controlDir);
-        File.WriteAllText(Path.Combine(controlDir, "boot.cmd"), BuildBootScript(sampleName));
+        File.WriteAllText(Path.Combine(controlDir, "boot.cmd"), BuildBootScript());
 
         // Writable: the runtime drops its diagnostic log here, which the host reads back after the run.
         var diagDir = Path.Combine(staging, "diag");
@@ -94,12 +93,15 @@ public sealed class SandboxInitService(string runtimeDirectory, string toolsDire
         return config.ToString();
     }
 
-    /// <summary>Pure: the one command WSB runs at logon — launch the runtime, passing the mapped sample path. The
-    /// runtime discovers the host (its default gateway) itself and uses the shared protocol port.</summary>
-    public static string BuildBootScript(string sampleFileName) =>
+    /// <summary>Pure: the commands WSB runs at logon — install Sysmon (if the tools folder is mapped) so there is an
+    /// event log to scan, then launch the runtime. Sysmon install is synchronous, so it is capturing before the runtime
+    /// starts any sample; the runtime enumerates the mapped sample folder itself and discovers the host (its default
+    /// gateway) on its own. See docs/wsb.md.</summary>
+    public static string BuildBootScript() =>
         $"""
         @echo off
-        start "" "{SandboxPaths.Runtime}\{SandboxPaths.RuntimeExe}" "{SandboxPaths.Sample}\{sampleFileName}"
+        if exist "{SandboxPaths.Tools}\sysmon\Sysmon64.exe" "{SandboxPaths.Tools}\sysmon\Sysmon64.exe" -accepteula -i "{SandboxPaths.Tools}\sysmon-config.xml"
+        start "" "{SandboxPaths.Runtime}\{SandboxPaths.RuntimeExe}"
         """;
 }
 

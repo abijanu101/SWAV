@@ -30,15 +30,18 @@ public static class BehaviorScoring
     };
 
     /// <summary>
-    /// The Behavior score is the weight of the single highest-severity detection — explainable ("flagged because one
-    /// High-severity Sigma rule fired") and robust to the detection count varying run to run. No detections ⇒ the
-    /// baseline. A count-aware (noisy-OR) variant can replace this later without touching callers.
+    /// The Behavior score is the weight of the single highest-severity <em>actionable</em> detection — explainable
+    /// ("flagged because one High-severity Sigma rule fired") and robust to the detection count varying run to run.
+    /// <see cref="SigmaLevel.Informational"/> hits are Hayabusa's timeline entries (an event merely happened), not
+    /// threats, so they are ignored. No actionable detections ⇒ the baseline. A count-aware (noisy-OR) variant can
+    /// replace this later without touching callers.
     /// </summary>
     public static double Score(IEnumerable<SigmaLevel> levels)
     {
         var best = NoDetections;
         foreach (var level in levels)
-            best = Math.Max(best, Weight(level));
+            if (level != SigmaLevel.Informational)
+                best = Math.Max(best, Weight(level));
         return best;
     }
 
