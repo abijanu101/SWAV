@@ -18,7 +18,7 @@
     from deleting the project's own test corpus.
 
     Windows Sandbox: the dynamic stage runs unresolved samples inside a disposable
-    Hyper-V-backed VM (see docs/wsb.md). The feature ships with Windows Pro/Enterprise/
+    Hyper-V-backed VM. The feature ships with Windows Pro/Enterprise/
     Education but is off by default; enabling it needs admin and a reboot.
 
     What it does
@@ -120,7 +120,7 @@ if ($already) {
 
 # ---------------------------------------------------------------------------
 # Windows Sandbox optional feature (running elevated here). Used by the dynamic
-# stage; see docs/wsb.md. Idempotent; enabling it may require a reboot.
+# stage. Idempotent; enabling it may require a reboot.
 # ---------------------------------------------------------------------------
 Write-Step "Configuring the Windows Sandbox feature"
 $rebootNeeded = $false
@@ -139,13 +139,13 @@ try {
 } catch {
     Write-Warn2 "Could not enable Windows Sandbox: $($_.Exception.Message.Split([Environment]::NewLine)[0])"
     Write-Host "     It requires Windows Pro/Enterprise/Education with virtualization enabled."
-    Write-Host "     The static pipeline is unaffected; only the dynamic stage needs it. See docs/wsb.md."
+    Write-Host "     The static pipeline is unaffected; only the dynamic stage needs it."
 }
 
 # ---------------------------------------------------------------------------
 # Inbound firewall rule for the host heartbeat listener (running elevated here).
 # The sandboxed runtime dials the host on this TCP port; without the rule the
-# host's accept is silently blocked. Idempotent. See docs/wsb.md.
+# host's accept is silently blocked. Idempotent.
 # ---------------------------------------------------------------------------
 Write-Step "Configuring the heartbeat firewall rule"
 $swavPort = 48654                       # must match SandboxProtocol.DefaultPort

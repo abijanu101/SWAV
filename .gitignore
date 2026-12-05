@@ -5,7 +5,7 @@ data/EMBER/
 # Public signature DBs — downloaded (see docs/static.md); rules.yar is generated and kept.
 data/signatures/hashes.txt
 data/signatures/fuzzy.txt
-# Dynamic-stage tools — downloaded by setup-tools.ps1 (Sysmon, Hayabusa + its rules), large.
+# Dynamic-stage tools — fetched by setup-tools.ps1 (Sysmon, Hayabusa, WinPmem, and the Volatility venv), all large.
 # The Sysmon config (data/tools/sysmon-config.xml) is ours and stays tracked.
 data/tools/sysmon/
 data/tools/hayabusa/

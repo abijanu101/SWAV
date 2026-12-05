@@ -5,7 +5,7 @@
 .DESCRIPTION
     The dynamic stage runs the sample in Windows Sandbox under Sysmon, scores the resulting event log with
     Hayabusa's Sigma ruleset (behavior), and captures a full RAM image with WinPmem that the host analyses with
-    Volatility's windows.malfind (memory). See docs/wsb.md. All are external tools, fetched here into data/tools/
+    Volatility's windows.malfind (memory). All are external tools, fetched here into data/tools/
     (gitignored). The Sysmon config (data/tools/sysmon-config.xml) ships with the repo and is left untouched.
 
       - Sysmon    : https://learn.microsoft.com/sysinternals/downloads/sysmon  (download.sysinternals.com)
@@ -100,7 +100,7 @@ if ((Test-Path $hayabusaExe) -and -not $Force) {
 # WinPmem (memory acquisition — the guest ships a full RAM image the host analyses with Volatility)
 # Each build self-loads a kernel driver, and Windows Sandbox enforces driver-signature policy (HVCI/DSE). Only the
 # go-winpmem build's driver was found to load in WSB — the older cross-signed mini and winpmem64's PTE method are
-# blocked. We fetch go-winpmem (primary) and winpmem64 (fallback); the dumper tries them in order. See docs/wsb.md.
+# blocked. We fetch go-winpmem (primary) and winpmem64 (fallback); the dumper tries them in order.
 # ---------------------------------------------------------------------------
 Write-Step 'WinPmem'
 # Pinned to the release that carries the signed go-winpmem build proven to load in the sandbox.
@@ -134,7 +134,7 @@ if ((Test-Path $winpmemPrimary) -and -not $Force) {
 # Volatility 3 (host-side memory analysis)
 # Runs windows.malfind over the RAM image the guest ships back; the host parses its CSV and scores it. Installed
 # self-contained in its own virtualenv (data/tools/volatility/venv) so it needs no global Python packages — the host
-# invokes venv/Scripts/vol.exe directly. Needs a Python 3 on PATH to create the venv. See docs/wsb.md.
+# invokes venv/Scripts/vol.exe directly. Needs a Python 3 on PATH to create the venv.
 # ---------------------------------------------------------------------------
 Write-Step 'Volatility 3'
 $volatilityDir = Join-Path $toolsDir 'volatility'
