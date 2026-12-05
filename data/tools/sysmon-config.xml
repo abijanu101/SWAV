@@ -1,0 +1,69 @@
+<!--
+  SWAV Sysmon configuration for the dynamic (behavioral) stage.
+
+  The sandbox runs exactly ONE sample in a disposable VM, so there is almost no background noise to filter — this
+  config therefore logs broadly and excludes little, giving Hayabusa's Sigma ruleset the most to match. It captures
+  the event types behavioral Sigma rules key on: process creation/termination, network connections, DNS queries,
+  file creation, registry writes, remote-thread injection, raw disk/volume access, named pipes, and image loads.
+
+  Installed in the sandbox at boot:  Sysmon64.exe -accepteula -i sysmon-config.xml   (see boot.cmd / docs/wsb.md)
+  Schema 4.90 matches recent Sysmon releases; Sysmon tolerates a slightly older schemaversion than the binary.
+-->
+<Sysmon schemaversion="4.90">
+  <EventFiltering>
+    <!-- 1: Process creation — the backbone of behavioral detection (command lines, parent/child chains). -->
+    <RuleGroup groupRelation="or">
+      <ProcessCreate onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 3: Network connections — beaconing, C2, lateral movement. Log all. -->
+    <RuleGroup groupRelation="or">
+      <NetworkConnect onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 5: Process termination — completes the process lifecycle for timeline analysis. -->
+    <RuleGroup groupRelation="or">
+      <ProcessTerminate onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 7: Image/DLL loads — unsigned/suspicious module loads. Noisiest event; kept because the VM is dedicated. -->
+    <RuleGroup groupRelation="or">
+      <ImageLoad onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 8: CreateRemoteThread — classic code injection. -->
+    <RuleGroup groupRelation="or">
+      <CreateRemoteThread onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 9: Raw disk access — ransomware / direct-volume reads. -->
+    <RuleGroup groupRelation="or">
+      <RawAccessRead onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 10: Process access — handle opens into other processes (credential theft, injection setup). -->
+    <RuleGroup groupRelation="or">
+      <ProcessAccess onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 11: File creation — dropped payloads, staged files. -->
+    <RuleGroup groupRelation="or">
+      <FileCreate onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 12/13/14: Registry object add/delete, value set, key/value rename — persistence, config. -->
+    <RuleGroup groupRelation="or">
+      <RegistryEvent onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 17/18: Named pipes created/connected — inter-process C2, some frameworks. -->
+    <RuleGroup groupRelation="or">
+      <PipeEvent onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- 22: DNS queries — domain resolution for C2/download. -->
+    <RuleGroup groupRelation="or">
+      <DnsQuery onmatch="exclude" />
+    </RuleGroup>
+  </EventFiltering>
+</Sysmon>

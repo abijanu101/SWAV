@@ -41,14 +41,19 @@ public abstract class CompiledSampleGenerator(CodeCompiler compiler, int seed = 
             plans[i] = (BuildSource(_random), exe);
         }
 
-        // Phase 2 — concurrent compilation, bounded to the core count.
+        // Phase 2 — concurrent compilation, bounded to the core count. Each sample's source is retained beside its
+        // .exe (<stem>.cs): the static stage scans the small framework-dependent PE, while the dynamic stage republishes
+        // that source self-contained so it runs in the vanilla (no-.NET) sandbox. See docs/wsb.md.
         var options = new ParallelOptions
         {
             CancellationToken = cancellationToken,
             MaxDegreeOfParallelism = Environment.ProcessorCount,
         };
         await Parallel.ForEachAsync(plans, options, async (plan, ct) =>
-            await compiler.CompileAsync(plan.Source, plan.ExePath, ct));
+        {
+            await File.WriteAllTextAsync(Path.ChangeExtension(plan.ExePath, ".cs"), plan.Source, ct);
+            await compiler.CompileAsync(plan.Source, plan.ExePath, ct);
+        });
 
         // Ordered by index, independent of completion order.
         return [.. plans.Select(p => new Sample(p.ExePath, IsMalicious))];

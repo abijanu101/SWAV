@@ -1,5 +1,6 @@
 // TODO: build services from config via ServiceFactory and run SwavHost.
 // Interim entry: corpus generation (default), EMBER training (train-ember), or a static scan of the corpus (scan).
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using SWAV.Core.Detectors;
@@ -198,18 +199,35 @@ if (args is ["dynamic", .. var dynArgs])
         return 1;
     }
 
-    // Sample: an explicit path if given, otherwise a throwaway (the stub runtime ignores the sample anyway).
-    string samplePath;
+    // Pick the sample: an explicit path if given, else the first benign corpus sample (which has retained source).
+    string? chosen;
     if (dynArgs.Length > 0)
     {
-        samplePath = Path.GetFullPath(dynArgs[0]);
-        if (!File.Exists(samplePath)) { Console.WriteLine($"Sample not found: {samplePath}"); return 1; }
+        chosen = Path.GetFullPath(dynArgs[0]);
+        if (!File.Exists(chosen)) { Console.WriteLine($"Sample not found: {chosen}"); return 1; }
     }
     else
     {
-        samplePath = Path.Combine(Path.GetTempPath(), "swav-dynamic-stub-sample.bin");
-        File.WriteAllBytes(samplePath, [0x4D, 0x5A, 0x90, 0x00]);   // harmless stand-in bytes
-        Console.WriteLine($"No sample given — using a throwaway at {samplePath}");
+        chosen = PickBenignCorpusSample();
+        if (chosen is null)
+        {
+            Console.WriteLine("No sample given and no benign corpus sample found. Generate the corpus first:");
+            Console.WriteLine("  dotnet run --project src/SWAV.Host");
+            return 1;
+        }
+        Console.WriteLine($"No sample given — using a benign corpus sample: {chosen}");
+    }
+
+    // The vanilla sandbox has no .NET, so a managed corpus sample (its source retained as <stem>.cs) is republished
+    // self-contained before the run. A real native PE (no sibling source) is used as-is. One full publish per run —
+    // slow, but simple; see docs/wsb.md. Published outputs are thrown away after the run.
+    var sourcePath = Path.ChangeExtension(chosen, ".cs");
+    string samplePath = chosen;
+    if (File.Exists(sourcePath))
+    {
+        Console.WriteLine($"Publishing {Path.GetFileName(chosen)} self-contained (this takes a bit)...");
+        samplePath = PublishSampleSelfContained(sourcePath);
+        Console.WriteLine($"  -> {samplePath}");
     }
 
     Console.WriteLine($"Listening on 0.0.0.0:{SandboxProtocol.DefaultPort} (ensure the firewall allows it — see docs/wsb.md)");
@@ -282,6 +300,63 @@ static void SeedEicarSignature(string hashesPath, string fuzzyPath)
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.AppendAllText(path, $"{comment}{Environment.NewLine}{value}{Environment.NewLine}");
     }
+}
+
+// First benign sample from the generated manifest that still has its retained source (<stem>.cs), so it can be
+// republished self-contained. Returns null if the corpus hasn't been generated.
+static string? PickBenignCorpusSample()
+{
+    var corpusRoot = Path.GetFullPath(Path.Combine("data", "generated"));
+    var manifestPath = Path.Combine(corpusRoot, "manifest.json");
+    if (!File.Exists(manifestPath))
+        return null;
+
+    var entries = JsonSerializer.Deserialize<List<ManifestEntry>>(File.ReadAllText(manifestPath)) ?? [];
+    return entries
+        .Where(e => !e.Malicious)
+        .Select(e => Path.Combine(corpusRoot, e.Path.Replace('/', Path.DirectorySeparatorChar)))
+        .FirstOrDefault(exe => File.Exists(exe) && File.Exists(Path.ChangeExtension(exe, ".cs")));
+}
+
+// Republish a retained sample source as a self-contained, single-file win-x64 exe that needs no .NET in the sandbox.
+// One full publish per run — deliberately simple over fast; see docs/wsb.md. Returns the published exe's path.
+static string PublishSampleSelfContained(string sourcePath)
+{
+    var work = Directory.CreateTempSubdirectory("swav-sc-").FullName;
+    var projDir = Path.Combine(work, "proj");
+    Directory.CreateDirectory(projDir);
+    File.Copy(sourcePath, Path.Combine(projDir, "Program.cs"));
+
+    // Mirror how CodeCompiler built it: explicit usings (no implicit), nullable on. Output name fixed to "sample".
+    File.WriteAllText(Path.Combine(projDir, "sample.csproj"),
+        """
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup>
+            <OutputType>Exe</OutputType>
+            <TargetFramework>net10.0</TargetFramework>
+            <AssemblyName>sample</AssemblyName>
+            <Nullable>enable</Nullable>
+            <ImplicitUsings>disable</ImplicitUsings>
+          </PropertyGroup>
+        </Project>
+        """);
+
+    var outDir = Path.Combine(work, "out");
+    var psi = new ProcessStartInfo("dotnet") { UseShellExecute = false };
+    foreach (var arg in new[]
+    {
+        "publish", Path.Combine(projDir, "sample.csproj"),
+        "-c", "Release", "-r", "win-x64", "--self-contained",
+        "-p:PublishSingleFile=true", "-o", outDir,
+    })
+        psi.ArgumentList.Add(arg);
+
+    using var process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start dotnet publish.");
+    process.WaitForExit();
+    if (process.ExitCode != 0)
+        throw new InvalidOperationException($"Self-contained publish failed (exit {process.ExitCode}).");
+
+    return Path.Combine(outDir, "sample.exe");
 }
 
 internal sealed record ManifestEntry(

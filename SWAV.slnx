@@ -8,5 +8,6 @@
   <Folder Name="/tests/">
     <Project Path="tests/SWAV.Core.Tests/SWAV.Core.Tests.csproj" />
     <Project Path="tests/SWAV.Generator.Tests/SWAV.Generator.Tests.csproj" />
+    <Project Path="tests/SWAV.Runtime.Tests/SWAV.Runtime.Tests.csproj" />
   </Folder>
 </Solution>

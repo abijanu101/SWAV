@@ -28,8 +28,11 @@ try
         return 1;
     }
 
+    var samplePath = args.Length > 0 ? args[0] : null;
+    Log($"sample: {samplePath ?? "(none passed)"}");
+
     using var channel = new TcpSandboxChannel(host, SandboxProtocol.DefaultPort);
-    await new SwavRuntime(channel, Log).RunAsync();
+    await new SwavRuntime(channel, Log).RunAsync(samplePath);
     Log("runtime finished cleanly");
     return 0;
 }

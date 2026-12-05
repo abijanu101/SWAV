@@ -16,6 +16,11 @@ public static class SandboxProtocol
     /// Comfortably larger than the interval so a CPU-contended sandbox is not falsely timed out.</summary>
     public static readonly TimeSpan HeartbeatTimeout = TimeSpan.FromSeconds(15);
 
+    /// <summary>Upper bound on how long the guest observes a sample before it stops on its own and sends Done — the
+    /// analysis window. The guest keeps heart-beating throughout, so this is safely longer than
+    /// <see cref="HeartbeatTimeout"/>; a sample that exits sooner ends the run early.</summary>
+    public static readonly TimeSpan MaxRunDuration = TimeSpan.FromSeconds(30);
+
     /// <summary>Hard cap on a single frame's payload, so a corrupt length prefix cannot force a huge allocation.</summary>
     public const int MaxMessageBytes = 64 * 1024;
 }
