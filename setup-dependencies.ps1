@@ -14,7 +14,7 @@
       4. (optional, -WithEmber) Download the EMBER feature subset and train data/EMBER/model.zip. Large (~GB streamed).
 
     After this, run setup-configure.ps1 once (as admin) to add the Defender exclusion,
-    then: dotnet run --project src/SWAV.Host   and   dotnet run --project src/SWAV.Host -- staircase
+    then: dotnet run --project src/SWAV.Host -- scan   (full pipeline over the corpus, which it generates if missing)
 
 .PARAMETER WithEmber
     Also download the EMBER 2018 feature subset and train the model. Streams a large
@@ -165,5 +165,4 @@ if ($WithEmber) {
 Write-Host "`n------------------------------------------------------------" -ForegroundColor White
 Write-Ok "Dependencies ready."
 Write-Host "Next:  ./setup-configure.ps1   (run once, as administrator - adds the Defender exclusion so EICAR samples survive)"
-Write-Host "Then:  dotnet run --project src/SWAV.Host           # generate the corpus"
-Write-Host "       dotnet run --project src/SWAV.Host -- staircase"
+Write-Host "Then:  dotnet run --project src/SWAV.Host -- scan   # full pipeline over the corpus (generates it if missing)"

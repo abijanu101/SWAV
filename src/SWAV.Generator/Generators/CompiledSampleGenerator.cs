@@ -26,7 +26,7 @@ public abstract class CompiledSampleGenerator(CodeCompiler compiler, int seed = 
     // sequentially, so it may use the shared Random freely.
     protected abstract string BuildSource(Random random);
 
-    public async Task<IReadOnlyList<Sample>> GenerateAsync(
+    public virtual async Task<IReadOnlyList<Sample>> GenerateAsync(
         string outputDirectory,
         int count,
         CancellationToken cancellationToken = default)

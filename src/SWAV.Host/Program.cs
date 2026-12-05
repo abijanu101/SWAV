@@ -1,5 +1,15 @@
-// TODO: build services from config via ServiceFactory and run SwavHost.
-// Interim entry: corpus generation (default), EMBER training (train-ember), or a static scan of the corpus (scan).
+// SWAV host — the full detection pipeline (static → dynamic), with two modes:
+//
+//   scan [--fresh]     Run every corpus sample through the whole pipeline and print a confusion-matrix report.
+//                      Generates the corpus first if it's missing (or always, with --fresh).
+//   <file>             Run one file through the whole pipeline and print its verdict and per-detector breakdown.
+//
+// Plus one setup utility (the EMBER model is gitignored, so it has to be buildable):
+//
+//   train-ember <features.jsonl> [model.zip]   Train the EMBER model from a feature dataset.
+//
+// Everything here is synchronous: the static and dynamic stages are sequential by design (only the in-sandbox runtime
+// is concurrent), and the one async dependency — the generator's parallel csc fan-out — is bridged at a single point.
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -13,13 +23,153 @@ using SWAV.Core.Services;
 using SWAV.Core.Services.Sandbox;
 using SWAV.Generator;
 using SWAV.Generator.Compilation;
+using SWAV.Generator.Generators;
 using SWAV.Generator.Generators.Data;
 using SWAV.Generator.Generators.Negative;
 using SWAV.Generator.Generators.Positive;
 
-if (args is ["train-ember", var jsonlPath, .. var rest])
+var dataRoot = Path.GetFullPath("data");
+var corpusRoot = Path.Combine(dataRoot, "generated");
+
+return args switch
 {
-    var modelOut = rest.Length > 0 ? rest[0] : Path.Combine("data", "EMBER", "model.zip");
+    ["train-ember", var jsonl, .. var rest] => TrainEmber(jsonl, rest),
+    ["scan", .. var scanArgs] => RunScan(scanArgs),
+    [var path, ..] when !IsReservedCommand(path) => RunFile(path),
+    _ => Usage(),
+};
+
+static bool IsReservedCommand(string arg) => arg is "scan" or "train-ember";
+
+int Usage()
+{
+    Console.WriteLine("""
+        SWAV — usage:
+          scan [--fresh]     full pipeline over the whole corpus, with an evaluation report
+          <file>             full pipeline on a single file
+          train-ember <features.jsonl> [model.zip]   (setup) rebuild the EMBER model
+        """);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Mode: scan — the whole corpus through the full pipeline.
+// ---------------------------------------------------------------------------------------------------------------------
+int RunScan(string[] scanArgs)
+{
+    EnsureStaticInputs();
+    if (scanArgs.Contains("--fresh") || !File.Exists(Path.Combine(corpusRoot, "manifest.json")))
+        GenerateCorpus();
+
+    var manifest = JsonSerializer.Deserialize<List<ManifestEntry>>(
+        File.ReadAllText(Path.Combine(corpusRoot, "manifest.json")))!;
+
+    // Skip any sample missing on disk — real-time AV quarantines the raw EICAR files unless data/ is excluded.
+    var present = manifest
+        .Where(e => File.Exists(CorpusPath(e)))
+        .ToList();
+    if (present.Count < manifest.Count)
+        Console.WriteLine($"WARNING: {manifest.Count - present.Count} sample(s) absent from disk — likely AV-quarantined. "
+                        + $"Exclude data/ from Defender so every row is real. Scanning the {present.Count} present.\n");
+
+    var staticService = BuildStaticService();
+    var paths = present.Select(CorpusPath).ToArray();
+
+    // Static over every present sample. A definitive static match (signature/YARA) already convicts — those samples do
+    // not need the sandbox; the rest carry their EMBER posterior forward as the dynamic stage's prior.
+    var statics = present
+        .Select((e, i) => staticService.Scan(new Sample(paths[i], e.Malicious)))
+        .ToArray();
+    var finals = (ScanResult[])statics.Clone();
+
+    // Dynamic over the samples that (a) static didn't already convict and (b) can actually run in the sandbox (managed,
+    // with their retained .cs). One sandbox boot scores the whole batch; each sample starts from its own static prior.
+    var (dynamicService, skipReason) = BuildDynamicService();
+    var candidates = Enumerable.Range(0, present.Count)
+        .Where(i => statics[i].Verdict != Verdict.Deny && HasManagedSource(paths[i]))
+        .ToList();
+
+    if (dynamicService is null)
+        Console.WriteLine($"[scan] dynamic stage skipped ({skipReason}) — static-only verdicts for the deferred samples.");
+    else if (candidates.Count == 0)
+        Console.WriteLine("[scan] no sandbox-runnable samples deferred to the dynamic stage.");
+    else
+    {
+        Console.WriteLine($"Preparing {candidates.Count} sample(s) for the sandbox...");
+        var runnables = candidates.Select(i => PublishSampleSelfContained(Path.ChangeExtension(paths[i], ".cs"))).ToList();
+        var samples = candidates.Select((i, k) => new Sample(runnables[k], present[i].Malicious)).ToList();
+        var priors = candidates.Select(i => statics[i].Score).ToList();
+
+        Console.WriteLine($"\nListening on 0.0.0.0:{SandboxProtocol.DefaultPort} (ensure the firewall allows it — see docs/wsb.md)");
+        Console.WriteLine($"Launching one sandbox for {samples.Count} sample(s)...\n");
+
+        var dynamicResults = dynamicService.ScanBatch(samples, priors);
+        for (var k = 0; k < candidates.Count; k++)
+            finals[candidates[k]] = Fuse(statics[candidates[k]], dynamicResults[k]);
+    }
+
+    PrintScanTable(present, statics, finals);
+
+    var report = new EvaluatorService().Evaluate(finals);
+    Console.WriteLine($"\nFull-pipeline verdict over {report.Total} labelled sample(s):");
+    Console.WriteLine($"  TP={report.TruePositives} TN={report.TrueNegatives} FP={report.FalsePositives} FN={report.FalseNegatives}");
+    Console.WriteLine($"  accuracy = {report.Accuracy:F3}   FPR = {report.FalsePositiveRate:F3}   FNR = {report.FalseNegativeRate:F3}");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Mode: single file — one file through the full pipeline.
+// ---------------------------------------------------------------------------------------------------------------------
+int RunFile(string fileArg)
+{
+    var path = Path.GetFullPath(fileArg);
+    if (!File.Exists(path)) { Console.WriteLine($"File not found: {path}"); return 1; }
+
+    EnsureStaticInputs();
+    var label = LookupCorpusLabel(path);
+    var staticResult = BuildStaticService().Scan(new Sample(path, label));
+    var final = staticResult;
+
+    if (staticResult.Verdict == Verdict.Deny)
+    {
+        Console.WriteLine("[scan] static stage convicted — skipping the dynamic stage.");
+    }
+    else
+    {
+        var sourcePath = Path.ChangeExtension(path, ".cs");
+        var runnable = File.Exists(sourcePath) ? sourcePath
+                     : path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? path
+                     : null;   // not a managed sample and not an exe — the sandbox can't run it
+
+        (DynamicDetectorService? dynamicService, string skipReason) =
+            runnable is null ? (null, "not an executable") : BuildDynamicService();
+        if (dynamicService is null)
+        {
+            Console.WriteLine($"[scan] dynamic stage skipped ({skipReason}) — static-only verdict.");
+        }
+        else
+        {
+            var exe = runnable!.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
+                ? PublishSampleSelfContained(runnable) : runnable;
+            Console.WriteLine($"\nListening on 0.0.0.0:{SandboxProtocol.DefaultPort} (ensure the firewall allows it — see docs/wsb.md)");
+            Console.WriteLine("Launching the sandbox...\n");
+            final = Fuse(staticResult, dynamicService.Scan(new Sample(exe, label), staticResult.Score));
+        }
+    }
+
+    Console.WriteLine($"\n{Path.GetFileName(path)} — verdict={final.Verdict} score={final.Score:F3}"
+                    + (label is bool m ? $"  (label: {(m ? "malicious" : "benign")})" : ""));
+    foreach (var v in final.DetectorVerdicts)
+        Console.WriteLine($"   {v.Detector,-10}: {v.Score:F3} ({v.Kind})");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Setup utility: EMBER model training.
+// ---------------------------------------------------------------------------------------------------------------------
+int TrainEmber(string jsonlPath, string[] rest)
+{
+    var modelOut = rest.Length > 0 ? rest[0] : Path.Combine(dataRoot, "EMBER", "model.zip");
     Console.WriteLine($"Reading EMBER features from {jsonlPath} ...");
     var rows = EmberDataset.ReadJsonl(jsonlPath).ToList();
     Console.WriteLine($"Training LightGBM on {rows.Count} labelled rows ...");
@@ -33,293 +183,112 @@ if (args is ["train-ember", var jsonlPath, .. var rest])
     return 0;
 }
 
-if (args is ["scan", ..])
-{
-    var dataRoot = Path.GetFullPath("data");           // committed inputs: ruleset, hash DBs, EMBER model
-    var corpusRoot = Path.Combine(dataRoot, "generated"); // the generated corpus + its manifest
-    var rulesPath = Path.Combine(dataRoot, "signatures", "rules.yar");
-    YaraRuleset.WriteDefault(rulesPath);
-    SeedEicarSignature(Path.Combine(dataRoot, "signatures", "hashes.txt"), Path.Combine(dataRoot, "signatures", "fuzzy.txt"));
+// ---------------------------------------------------------------------------------------------------------------------
+// Pipeline building blocks.
+// ---------------------------------------------------------------------------------------------------------------------
 
-    // Definitive detectors run Signature → ssdeep → YARA. The deny is a set-union, so order is metric-neutral: it
-    // only decides which detector is *credited* and where the early exit fires. ssdeep runs before YARA on purpose
-    // — it gives fuzzy hashing first crack at near-duplicates, so its real contribution is visible (nothing here,
-    // because of ssdeep's small-input cap — see docs/results.md) instead of being hidden behind YARA's broader
-    // content rules. EMBER (the probabilistic scorer) runs last — it never early-exits.
-    var detectors = new IStaticDetector[]
-    {
+// The static stage: Signature → ssdeep → YARA (definitive deciders) then EMBER as a soft scorer. The soft EMBER
+// posterior is the prior the dynamic stage starts from.
+StaticDetectorService BuildStaticService()
+{
+    var rulesPath = Path.Combine(dataRoot, "signatures", "rules.yar");
+    return new StaticDetectorService(
+    [
         new SignatureDetector(Path.Combine(dataRoot, "signatures", "hashes.txt")),
         new SsdeepDetector(Path.Combine(dataRoot, "signatures", "fuzzy.txt")),
         new YaraDetector(rulesPath),
-        new EmberDetector(Path.Combine(dataRoot, "EMBER", "model.zip")),
-    };
-    var staticDetector = new StaticDetectorService(detectors);
-
-    var manifest = JsonSerializer.Deserialize<List<ManifestEntry>>(
-        await File.ReadAllTextAsync(Path.Combine(corpusRoot, "manifest.json")))!;
-
-    // Skip any sample missing on disk — real-time AV quarantines the raw EICAR files unless data/ is excluded.
-    var present = manifest
-        .Where(e => File.Exists(Path.Combine(corpusRoot, e.Path.Replace('/', Path.DirectorySeparatorChar))))
-        .ToList();
-    if (present.Count < manifest.Count)
-        Console.WriteLine($"WARNING: {manifest.Count - present.Count} sample(s) absent from disk — likely AV-quarantined. Exclude data/ from Defender so the EICAR samples are scanned.\n");
-
-    // Hard (definitive) verdict is the only conclusive static decision; the soft EMBER prior rides along on Score
-    // and is the seed for the dynamic stage, so we report it separately rather than folding it into the matrix.
-    const double priorFloor = 0.5;   // "elevated" = the soft signal leans malicious
-    int tp = 0, tn = 0, fp = 0, fn = 0;
-    var definitiveHits = new Dictionary<string, int>();
-    var deferredMal = new List<double>();
-    var deferredBen = new List<double>();
-
-    foreach (var entry in present)
-    {
-        var path = Path.Combine(corpusRoot, entry.Path.Replace('/', Path.DirectorySeparatorChar));
-        var result = staticDetector.Scan(new Sample(path, entry.Malicious));
-
-        var denied = result.Verdict == Verdict.Deny;
-        if (denied)
-        {
-            foreach (var dv in result.DetectorVerdicts.Where(d => d.Kind == DetectorKind.Definitive && d.IsMalicious))
-                definitiveHits[dv.Detector] = definitiveHits.GetValueOrDefault(dv.Detector) + 1;
-
-            if (entry.Malicious) tp++; else fp++;
-        }
-        else
-        {
-            if (entry.Malicious) fn++; else tn++;             // not conclusively blocked by the static stage
-            (entry.Malicious ? deferredMal : deferredBen).Add(result.Score);
-        }
-    }
-
-    static string Elevated(List<double> priors, double floor)
-    {
-        var hi = priors.Where(p => p >= floor).ToList();
-        var mean = hi.Count > 0 ? hi.Average() : 0.0;
-        return $"{hi.Count} elevated (mean prior {mean:F2})";
-    }
-
-    var fpr = fp + tn > 0 ? fp / (double)(fp + tn) : 0.0;   // benign wrongly denied
-    var fnr = fn + tp > 0 ? fn / (double)(fn + tp) : 0.0;   // malicious not denied
-
-    Console.WriteLine($"Scanned {present.Count} samples.");
-    Console.WriteLine("Static (definitive) verdict — Deny only on a signature/ssdeep/YARA match; soft EMBER prior deferred:");
-    Console.WriteLine($"  TP={tp} TN={tn} FP={fp} FN={fn}   accuracy = {(tp + tn) / (double)present.Count:F3}");
-    Console.WriteLine($"  FPR = {fpr:F3}   FNR = {fnr:F3}");
-    Console.WriteLine("  (FN here = evasive malware not conclusively blocked — carried forward as a prior, not cleared)");
-    Console.WriteLine("  definitive hits: " + string.Join(", ", definitiveHits.Select(kv => $"{kv.Key}={kv.Value}")));
-    Console.WriteLine($"EMBER prior handed to the dynamic stage (floor {priorFloor:F2}):");
-    Console.WriteLine($"  malicious deferred: {Elevated(deferredMal, priorFloor)}  of {deferredMal.Count}");
-    Console.WriteLine($"  benign    deferred: {Elevated(deferredBen, priorFloor)}  of {deferredBen.Count}");
-    Console.WriteLine("  (malicious & benign priors overlap ⇒ the static stage cannot separate them; dynamic must)");
-    return 0;
+        new EmberDetector(Path.Combine(dataRoot, "EMBER", "model.zip")),   // scorer (soft prior), never a hard decider
+    ]);
 }
 
-if (args is ["staircase", ..])
+// The dynamic stage, or null (with a reason) when it can't run — the vanilla sandbox has no .NET, so SWAV.Runtime must
+// be published self-contained first. Behavior (Hayabusa) and memory (Volatility) degrade to "unscored" on their own if
+// their tools are absent.
+(DynamicDetectorService? Service, string Reason) BuildDynamicService()
 {
-    var dataRoot = Path.GetFullPath("data");
-    var corpusRoot = Path.Combine(dataRoot, "generated");
+    var runtimeDir = Path.GetFullPath(Path.Combine("artifacts", "runtime"));
+    var runtimeExe = Path.Combine(runtimeDir, SandboxPaths.RuntimeExe);
+    if (!File.Exists(runtimeExe))
+        return (null, "SWAV.Runtime not published — run: dotnet publish src/SWAV.Runtime -c Release -r win-x64 --self-contained -o artifacts/runtime");
+
+    var toolsDir = Path.GetFullPath(Path.Combine("data", "tools"));
+    var behaviorAnalyzer = new BehaviorAnalyzer(Path.Combine(toolsDir, "hayabusa"), Console.WriteLine);
+    var memoryAnalyzer = new MemoryAnalyzer(Path.Combine(toolsDir, "volatility"), Console.WriteLine,
+        Path.GetFullPath(Path.Combine("artifacts", "memory-dev", "malfind.csv")));
+
+    // Generous accept window: a cold sandbox boot + Sysmon install + the sample's first-run extraction can take minutes.
+    var sandboxInit = new SandboxInitService(runtimeDir, toolsDir);
+    return (new DynamicDetectorService(sandboxInit, behaviorAnalyzer, memoryAnalyzer, acceptTimeout: TimeSpan.FromMinutes(5)), "");
+}
+
+// Merge a sample's static and dynamic results into one: the dynamic stage's fused score/verdict (it started from the
+// static prior), carrying the original labelled sample and the full list of detector contributions for display.
+static ScanResult Fuse(ScanResult staticResult, ScanResult dynamicResult)
+    => new(staticResult.Sample, dynamicResult.Verdict,
+           [.. staticResult.DetectorVerdicts, .. dynamicResult.DetectorVerdicts], dynamicResult.Score);
+
+static bool HasManagedSource(string exePath) => File.Exists(Path.ChangeExtension(exePath, ".cs"));
+
+string CorpusPath(ManifestEntry e) => Path.Combine(corpusRoot, e.Path.Replace('/', Path.DirectorySeparatorChar));
+
+void PrintScanTable(List<ManifestEntry> present, ScanResult[] statics, ScanResult[] finals)
+{
+    Console.WriteLine("\n=== Full-pipeline results ===");
+    Console.WriteLine("| Sample | Label | Static | Behavior | Memory | Score | Verdict |");
+    Console.WriteLine("|--------|-------|--------|----------|--------|-------|---------|");
+    for (var i = 0; i < present.Count; i++)
+    {
+        var stem = Path.GetFileNameWithoutExtension(present[i].Path);
+        var label = present[i].Malicious ? "malicious" : "benign";
+        var beh = finals[i].DetectorVerdicts.FirstOrDefault(v => v.Detector == "Behavior")?.Score;
+        var mem = finals[i].DetectorVerdicts.FirstOrDefault(v => v.Detector == "Memory")?.Score;
+        Console.WriteLine($"| {stem} | {label} | {statics[i].Score:F2} | {beh?.ToString("F2") ?? "-"} "
+                        + $"| {mem?.ToString("F2") ?? "-"} | {finals[i].Score:F3} | {finals[i].Verdict} |");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Corpus generation (bridged to the async generator at this single synchronous point) and its static inputs.
+// ---------------------------------------------------------------------------------------------------------------------
+void GenerateCorpus()
+{
+    var compiler = new CodeCompiler();
+    var sampleGenerators = new ISampleGenerator[]
+    {
+        new SimpleBenignGenerator(compiler),
+        new PowerShellSpawnerGenerator(compiler),
+        new FileChurnGenerator(compiler),
+        new LoopbackBeaconGenerator(compiler),
+        new InertPackerGenerator(compiler),
+        new EicarGenerator(),
+        new EicarCarrierGenerator(),
+        new PackerGenerator(),
+        new SelfExtractingPackerGenerator(compiler),
+        // new RansomwareGenerator(),   // live payload — author & vet in a sandbox first; see docs/generator.md.
+    }
+    // Hand-authored one-off samples: write the C# in InlineSamples and it's compiled and wired like the rest.
+    .Concat(InlineSamples.All(compiler)).ToArray();
+
+    var dummyGenerators = new IDummyFileGenerator[] { new DocxGenerator(), new XlsxGenerator() };
+
+    var generator = new GeneratorService(sampleGenerators, dummyGenerators, corpusRoot);
+    Console.WriteLine($"Generating corpus into {corpusRoot} ...");
+    // The host is synchronous; the generator fans csc out across cores internally. Bridge it here, once.
+    var corpus = generator.GenerateCorpusAsync().GetAwaiter().GetResult();
+    Console.WriteLine($"Done: {corpus.Count} samples.\n");
+}
+
+// Write the committed static inputs the detectors need: the YARA ruleset and the seeded EICAR signatures.
+void EnsureStaticInputs()
+{
     var rulesPath = Path.Combine(dataRoot, "signatures", "rules.yar");
     YaraRuleset.WriteDefault(rulesPath);
     SeedEicarSignature(Path.Combine(dataRoot, "signatures", "hashes.txt"), Path.Combine(dataRoot, "signatures", "fuzzy.txt"));
-
-    var manifest = JsonSerializer.Deserialize<List<ManifestEntry>>(
-        await File.ReadAllTextAsync(Path.Combine(corpusRoot, "manifest.json")))!;
-
-    // Skip any sample missing on disk — real-time AV quarantines the raw EICAR files unless data/ is excluded.
-    var present = manifest
-        .Where(e => File.Exists(Path.Combine(corpusRoot, e.Path.Replace('/', Path.DirectorySeparatorChar))))
-        .ToList();
-    if (present.Count < manifest.Count)
-        Console.WriteLine($"WARNING: {manifest.Count - present.Count} sample(s) absent from disk — likely AV-quarantined. Exclude data/ from Defender so the EICAR rows are real. Evaluating the {present.Count} present.\n");
-
-    var signature = new SignatureDetector(Path.Combine(dataRoot, "signatures", "hashes.txt"));
-    var ssdeep = new SsdeepDetector(Path.Combine(dataRoot, "signatures", "fuzzy.txt"));
-    using var yara = new YaraDetector(rulesPath);
-    var emberModel = Path.Combine(dataRoot, "EMBER", "model.zip");
-    var emberDecider = new EmberDetector(emberModel, deciderThreshold: 0.5);   // EMBER as a hard decider
-    var emberScorer = new EmberDetector(emberModel);                           // EMBER as a soft prior
-
-    // Each step adds one component to the previous pipeline; the last two show the EMBER decider→scorer demotion.
-    // Order is Signature → ssdeep → YARA, matching the runtime pipeline. ssdeep is added before YARA deliberately:
-    // its row then shows what fuzzy hashing catches on its own (nothing — the small-input cap), instead of YARA
-    // silently absorbing the credit one step earlier.
-    (string Label, string Sig, string Ssd, string Yara, string Ember, IStaticDetector[] Detectors)[] steps =
-    [
-        ("Signature only",    "decider", "absent",  "absent",  "absent",  [signature]),
-        ("+ ssdeep",          "decider", "decider", "absent",  "absent",  [signature, ssdeep]),
-        ("+ YARA",            "decider", "decider", "decider", "absent",  [signature, ssdeep, yara]),
-        ("+ EMBER (decider)", "decider", "decider", "decider", "decider", [signature, ssdeep, yara, emberDecider]),
-        ("+ EMBER (scorer)",  "decider", "decider", "decider", "scorer",  [signature, ssdeep, yara, emberScorer]),
-    ];
-
-    (int Tp, int Tn, int Fp, int Fn) Evaluate(IStaticDetector[] detectors)
-    {
-        var svc = new StaticDetectorService(detectors);
-        int tp = 0, tn = 0, fp = 0, fn = 0;
-        foreach (var entry in present)
-        {
-            var path = Path.Combine(corpusRoot, entry.Path.Replace('/', Path.DirectorySeparatorChar));
-            var denied = svc.Scan(new Sample(path, entry.Malicious)).Verdict == Verdict.Deny;
-            if (entry.Malicious) { if (denied) tp++; else fn++; }
-            else { if (denied) fp++; else tn++; }
-        }
-        return (tp, tn, fp, fn);
-    }
-
-    Console.WriteLine($"Staircase over {present.Count} samples (public SHA-256 DB: {CountDbEntries(Path.Combine(dataRoot, "signatures", "hashes.txt"))} hashes; fuzzy DB: {CountDbEntries(Path.Combine(dataRoot, "signatures", "fuzzy.txt"))} entries):\n");
-    Console.WriteLine("| Step | Signature | ssdeep | YARA | EMBER | FPR | FNR | TP/TN/FP/FN |");
-    Console.WriteLine("|------|-----------|--------|------|-------|-----|-----|-------------|");
-    foreach (var step in steps)
-    {
-        var (tp, tn, fp, fn) = Evaluate(step.Detectors);
-        var fpr = fp + tn > 0 ? fp / (double)(fp + tn) : 0.0;
-        var fnr = fn + tp > 0 ? fn / (double)(fn + tp) : 0.0;
-        Console.WriteLine($"| {step.Label} | {step.Sig} | {step.Ssd} | {step.Yara} | {step.Ember} | {fpr:F3} | {fnr:F3} | {tp}/{tn}/{fp}/{fn} |");
-    }
-    return 0;
-
-    static int CountDbEntries(string path)
-        => File.Exists(path) ? File.ReadLines(path).Count(l => l.Trim() is { Length: > 0 } t && !t.StartsWith('#')) : 0;
 }
 
-// Stub dynamic stage: launch the sandbox, stand up the host listener, and read the runtime's Ready/Heartbeat*3/Done
-// stream — proving the host↔sandbox channel end-to-end before real detectors exist. Needs SWAV.Runtime published
-// self-contained (the vanilla sandbox has no .NET) and the inbound port open in the firewall — see docs/wsb.md.
-if (args is ["dynamic", .. var dynArgs])
-{
-    var runtimeDir = Path.GetFullPath(Path.Combine("artifacts", "runtime"));
-    var toolsDir = Path.GetFullPath(Path.Combine("data", "tools"));   // optional; SandboxInitService skips it if absent
-
-    var runtimeExe = Path.Combine(runtimeDir, SandboxPaths.RuntimeExe);
-    if (!File.Exists(runtimeExe))
-    {
-        Console.WriteLine($"SWAV.Runtime is not published at {runtimeExe}. Publish it self-contained first:");
-        Console.WriteLine($"  dotnet publish src/SWAV.Runtime -c Release -r win-x64 --self-contained -o \"{runtimeDir}\"");
-        return 1;
-    }
-
-    // Opt-in batching: `dynamic --batch` runs many samples in ONE sandbox boot (amortising the ~minute of boot +
-    // Sysmon install). Without it, a single sample runs the same code path (a batch of one). Explicit paths may follow
-    // either form; with --batch and no paths, the whole publishable corpus is run.
-    var batch = dynArgs is ["--batch", ..];
-    var paths = batch ? dynArgs[1..] : dynArgs;
-
-    // Resolve the selections to run: (source path on host, ground-truth label if known).
-    List<(string Path, bool? Malicious)> selections;
-    if (paths.Length > 0)
-    {
-        selections = [];
-        foreach (var a in paths)
-        {
-            var p = Path.GetFullPath(a);
-            if (!File.Exists(p)) { Console.WriteLine($"Sample not found: {p}"); return 1; }
-            selections.Add((p, LookupCorpusLabel(p)));
-        }
-    }
-    else if (batch)
-    {
-        selections = GatherPublishableCorpus();
-        if (selections.Count == 0)
-        {
-            Console.WriteLine("No publishable corpus samples found (need managed samples with retained .cs). Generate the corpus first:");
-            Console.WriteLine("  dotnet run --project src/SWAV.Host");
-            return 1;
-        }
-        Console.WriteLine($"Batch over {selections.Count} corpus sample(s) — each published self-contained (a few seconds + ~70MB temp apiece).");
-    }
-    else
-    {
-        var benign = PickBenignCorpusSample();
-        if (benign is null)
-        {
-            Console.WriteLine("No sample given and no benign corpus sample found. Generate the corpus first:");
-            Console.WriteLine("  dotnet run --project src/SWAV.Host");
-            return 1;
-        }
-        Console.WriteLine($"No sample given — using a benign corpus sample: {benign}");
-        selections = [(benign, false)];
-    }
-
-    // The vanilla sandbox has no .NET, so a managed sample (its source retained as <stem>.cs) is republished
-    // self-contained — named after its stem so each sample's exe and scoped log stay distinct. A real native PE (no
-    // sibling source) is used as-is. One full publish per managed sample; outputs are thrown away after the run.
-    Console.WriteLine("Preparing samples...");
-    var samples = new List<Sample>();
-    foreach (var (path, malicious) in selections)
-    {
-        var sourcePath = Path.ChangeExtension(path, ".cs");
-        var runnable = File.Exists(sourcePath) ? PublishSampleSelfContained(sourcePath) : path;
-        samples.Add(new Sample(runnable, malicious));
-        Console.WriteLine($"  {Path.GetFileNameWithoutExtension(path)} -> {Path.GetFileName(runnable)}");
-    }
-
-    // Behavior analysis runs on the host (not the VM): Hayabusa over the scoped Sysmon log the guest ships back.
-    var hayabusaDir = Path.Combine(toolsDir, "hayabusa");
-    var behaviorAnalyzer = new BehaviorAnalyzer(hayabusaDir, Console.WriteLine);
-    if (!behaviorAnalyzer.IsAvailable)
-        Console.WriteLine($"Note: Hayabusa not found under {hayabusaDir} — behavior will be unscored. Run ./setup-tools.ps1.");
-
-    Console.WriteLine($"\nListening on 0.0.0.0:{SandboxProtocol.DefaultPort} (ensure the firewall allows it — see docs/wsb.md)");
-    Console.WriteLine($"Launching one sandbox for {samples.Count} sample(s)...\n");
-
-    // Generous accept window: a cold sandbox boot + Sysmon driver install + the self-contained sample's first-run
-    // extraction can take a few minutes before the runtime connects, and the boot time is highly variable — a window
-    // that is too short costs a whole wasted run, so err long. The watchdog takes over once connected.
-    var sandboxInit = new SandboxInitService(runtimeDir, toolsDir);
-    var dynamicService = new DynamicDetectorService(sandboxInit, behaviorAnalyzer, acceptTimeout: TimeSpan.FromMinutes(5));
-    var results = dynamicService.ScanBatch(samples);
-
-    if (batch)
-    {
-        PrintBatchResults(results);
-    }
-    else
-    {
-        var result = results[0];
-        Console.WriteLine($"\n[dynamic] verdict={result.Verdict} score={result.Score:F3}");
-        foreach (var v in result.DetectorVerdicts)
-            Console.WriteLine($"   {v.Detector}: {v.Score:F3}");
-    }
-    return 0;
-}
-
-var compiler = new CodeCompiler();
-
-var sampleGenerators = new ISampleGenerator[]
-{
-    new SimpleBenignGenerator(compiler),
-    new PowerShellSpawnerGenerator(compiler),
-    new FileChurnGenerator(compiler),
-    new LoopbackBeaconGenerator(compiler),
-    new InertPackerGenerator(compiler),
-    new EicarGenerator(),
-    new EicarCarrierGenerator(),
-    new PackerGenerator(),
-    new SelfExtractingPackerGenerator(compiler),
-    // new RansomwareGenerator(),   // live payload — author & vet in a sandbox first; see docs/generator.md.
-};
-
-var dummyGenerators = new IDummyFileGenerator[]
-{
-    new DocxGenerator(),
-    new XlsxGenerator(),
-};
-
-// Generated corpus lives under data/generated (wiped each run, gitignored); committed inputs — the YARA ruleset,
-// signature/fuzzy DBs, the EMBER model — sit alongside it under data/ and are never touched by generation.
-var outputDirectory = Path.GetFullPath(Path.Combine("data", "generated"));
-var generator = new GeneratorService(sampleGenerators, dummyGenerators, outputDirectory);
-
-Console.WriteLine($"Generating corpus into {outputDirectory} ...");
-var corpus = await generator.GenerateCorpusAsync();
-Console.WriteLine($"Done: {corpus.Count} samples.");
-return 0;
-
-// Seed the DBs with the one signature our synthetic corpus legitimately shares with real AV databases: the
-// canonical EICAR. ONLY the canonical form — so the exact SHA-256 detector catches a canonical EICAR file but
-// misses its whitespace variants (the exact-vs-fuzzy lesson). Idempotent. See EicarGenerator and docs/results.md.
+// Seed the DBs with the one signature our synthetic corpus legitimately shares with real AV databases: the canonical
+// EICAR. ONLY the canonical form — so the exact SHA-256 detector catches a canonical EICAR file but misses its
+// whitespace variants (the exact-vs-fuzzy lesson). Idempotent. See EicarGenerator and docs/results.md.
 static void SeedEicarSignature(string hashesPath, string fuzzyPath)
 {
     var eicar = EicarVariants.Canonical();
@@ -330,8 +299,7 @@ static void SeedEicarSignature(string hashesPath, string fuzzyPath)
         AppendIfMissing(fuzzyPath, fuzzy, "# canonical EICAR ssdeep (seeded — scores too low to fire; see docs/results.md)");
 
     // Seed the EICAR-CARRIER reference ssdeep. Unlike the 68-byte canonical EICAR (which ssdeep caps at ~18), the
-    // ~3 KB carrier is large enough to match: this is what lets fuzzy hashing catch the reference and its mild
-    // variants while still missing the heavy ones. See EicarCarrier and docs/results.md.
+    // ~3 KB carrier is large enough to match: this is what lets fuzzy hashing catch the reference and its mild variants.
     if (SsdeepDetector.ComputeHash(EicarCarrier.Reference()) is { } carrierFuzzy)
         AppendIfMissing(fuzzyPath, carrierFuzzy, "# EICAR-carrier reference ssdeep (seeded — see docs/results.md)");
 
@@ -342,22 +310,6 @@ static void SeedEicarSignature(string hashesPath, string fuzzyPath)
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.AppendAllText(path, $"{comment}{Environment.NewLine}{value}{Environment.NewLine}");
     }
-}
-
-// First benign sample from the generated manifest that still has its retained source (<stem>.cs), so it can be
-// republished self-contained. Returns null if the corpus hasn't been generated.
-static string? PickBenignCorpusSample()
-{
-    var corpusRoot = Path.GetFullPath(Path.Combine("data", "generated"));
-    var manifestPath = Path.Combine(corpusRoot, "manifest.json");
-    if (!File.Exists(manifestPath))
-        return null;
-
-    var entries = JsonSerializer.Deserialize<List<ManifestEntry>>(File.ReadAllText(manifestPath)) ?? [];
-    return entries
-        .Where(e => !e.Malicious)
-        .Select(e => Path.Combine(corpusRoot, e.Path.Replace('/', Path.DirectorySeparatorChar)))
-        .FirstOrDefault(exe => File.Exists(exe) && File.Exists(Path.ChangeExtension(exe, ".cs")));
 }
 
 // Republish a retained sample source as a self-contained, single-file win-x64 exe that needs no .NET in the sandbox.
@@ -403,58 +355,15 @@ static string PublishSampleSelfContained(string sourcePath)
     return Path.Combine(outDir, stem + ".exe");
 }
 
-// All corpus samples that can run in the sandbox (managed, with retained .cs source), with their ground-truth labels.
-static List<(string Path, bool? Malicious)> GatherPublishableCorpus()
+// Ground-truth label for a file path, looked up in the manifest by file name; null if unknown (e.g. an ad-hoc file).
+bool? LookupCorpusLabel(string exePath)
 {
-    var corpusRoot = Path.GetFullPath(Path.Combine("data", "generated"));
     var manifestPath = Path.Combine(corpusRoot, "manifest.json");
-    if (!File.Exists(manifestPath))
-        return [];
-
-    var entries = JsonSerializer.Deserialize<List<ManifestEntry>>(File.ReadAllText(manifestPath)) ?? [];
-    return [.. entries
-        .Select(e => (Path: Path.Combine(corpusRoot, e.Path.Replace('/', Path.DirectorySeparatorChar)), e.Malicious))
-        .Where(x => File.Exists(x.Path) && File.Exists(Path.ChangeExtension(x.Path, ".cs")))
-        .Select(x => (x.Path, (bool?)x.Malicious))];
-}
-
-// Ground-truth label for an explicit sample path, looked up in the manifest by file name; null if unknown.
-static bool? LookupCorpusLabel(string exePath)
-{
-    var manifestPath = Path.GetFullPath(Path.Combine("data", "generated", "manifest.json"));
     if (!File.Exists(manifestPath))
         return null;
     var entries = JsonSerializer.Deserialize<List<ManifestEntry>>(File.ReadAllText(manifestPath)) ?? [];
     var name = Path.GetFileName(exePath);
     return entries.FirstOrDefault(e => Path.GetFileName(e.Path) == name)?.Malicious;
-}
-
-// Per-sample results table plus a labelled confusion summary (for the dynamic batch).
-static void PrintBatchResults(IReadOnlyList<ScanResult> results)
-{
-    Console.WriteLine("\n=== Dynamic batch results ===");
-    Console.WriteLine("| Sample | Label | Behavior | Memory | Score | Verdict |");
-    Console.WriteLine("|--------|-------|----------|--------|-------|---------|");
-    foreach (var r in results)
-    {
-        var stem = Path.GetFileNameWithoutExtension(r.Sample.Path);
-        var label = r.Sample.IsMalicious is bool m ? (m ? "malicious" : "benign") : "?";
-        var beh = r.DetectorVerdicts.FirstOrDefault(v => v.Detector == "Behavior")?.Score;
-        var mem = r.DetectorVerdicts.FirstOrDefault(v => v.Detector == "Memory")?.Score;
-        Console.WriteLine($"| {stem} | {label} | {beh?.ToString("F2") ?? "-"} | {mem?.ToString("F2") ?? "-"} | {r.Score:F3} | {r.Verdict} |");
-    }
-
-    var labelled = results.Where(r => r.Sample.IsMalicious is not null).ToList();
-    if (labelled.Count == 0)
-        return;
-    int tp = 0, tn = 0, fp = 0, fn = 0;
-    foreach (var r in labelled)
-    {
-        var deny = r.Verdict == Verdict.Deny;
-        if (r.Sample.IsMalicious!.Value) { if (deny) tp++; else fn++; }
-        else { if (deny) fp++; else tn++; }
-    }
-    Console.WriteLine($"\nDynamic verdict over {labelled.Count} labelled sample(s): TP={tp} TN={tn} FP={fp} FN={fn}");
 }
 
 internal sealed record ManifestEntry(

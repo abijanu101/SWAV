@@ -10,6 +10,7 @@ data/signatures/fuzzy.txt
 data/tools/sysmon/
 data/tools/hayabusa/
 data/tools/winpmem/
+data/tools/volatility/
 
 
 ## A streamlined .gitignore for modern .NET projects

@@ -4,9 +4,12 @@ A **staircase** evaluation of the static stage: start with exact signatures alon
 
 ```
 ./setup-configure.ps1                              # once, as admin — excludes data/ from Defender so EICAR survives
-dotnet run --project src/SWAV.Host                 # (re)generate the 40-sample corpus
-dotnet run --project src/SWAV.Host -- staircase     # prints the matrix below
+dotnet run --project src/SWAV.Host -- scan          # full pipeline over the corpus (generates it if missing)
 ```
+
+> The per-row breakdown below was produced by an earlier `staircase` development mode. The host now exposes a single
+> `scan` that runs the **whole** pipeline (static → dynamic) and reports the final confusion matrix; the layered arc
+> each row illustrates still holds inside that one pass.
 
 **Technique columns** record each detector's *role* at that step:
 

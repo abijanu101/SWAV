@@ -170,6 +170,5 @@ Write-Ok "Configuration complete."
 if ($rebootNeeded) {
     Write-Warn2 "A REBOOT is required before Windows Sandbox can be used."
 }
-Write-Host "Now regenerate so the EICAR samples survive this time:"
-Write-Host "  dotnet run --project src/SWAV.Host"
-Write-Host "  dotnet run --project src/SWAV.Host -- staircase"
+Write-Host "Now run the full pipeline (it regenerates the corpus so the EICAR samples survive this time):"
+Write-Host "  dotnet run --project src/SWAV.Host -- scan"

@@ -85,14 +85,15 @@ On the 30 k-row subset (17 613 train / 4 353 test): **accuracy 0.918, AUC 0.974,
 
 ## 4. Running the pipeline
 
-Interim commands on `SWAV.Host` (until `ServiceFactory`/`SwavHost` wire this from XML):
+`SWAV.Host` has two modes (plus one setup utility):
 
 | Command | Does |
 |---|---|
-| `dotnet run --project src/SWAV.Host` | generate the corpus into `data/generated/` |
-| `… -- train-ember <jsonl> [model.zip]` | train the EMBER model, print metrics |
-| `… -- scan` | build all four detectors (inputs from `data/`), scan `data/generated/manifest.json`, print the definitive confusion matrix + the deferred EMBER priors |
-| `… -- staircase` | run the cumulative detector configs (signature → +ssdeep → +YARA → +EMBER decider → +EMBER scorer) and print the FPR/FNR matrix — see `docs/results.md` |
+| `dotnet run --project src/SWAV.Host -- scan [--fresh]` | run the **full** pipeline (static → dynamic) over the whole corpus and print the confusion matrix; generates the corpus first if it's missing (or always, with `--fresh`) |
+| `dotnet run --project src/SWAV.Host -- <file>` | run the full pipeline on a single file and print its verdict + per-detector breakdown |
+| `… -- train-ember <jsonl> [model.zip]` | *(setup)* train the EMBER model and print metrics (the model is gitignored, so it has to be buildable) |
+
+The static stage short-circuits on a definitive match (signature/YARA), so a convicted sample never reaches the sandbox; everything else carries its EMBER posterior forward as the dynamic stage's prior.
 
 End-to-end `scan` over the generated corpus (40 samples, default `basePrior = 0.5`, `data/` excluded from Defender so the EICAR files survive):
 

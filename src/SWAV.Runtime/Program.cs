@@ -41,10 +41,11 @@ try
     var exporter = sysmonInstalled ? new SysmonScopeExporter(SandboxPaths.Out, Log) : null;
     Log($"behavior capture: {(exporter is null ? "off (Sysmon not mapped)" : "Sysmon subtree export")}");
 
-    // Capture a full RAM image at the end of the run when WinPmem is mapped; the host analyses it with Volatility.
-    var winpmemExe = Path.Combine(SandboxPaths.Tools, "winpmem", "winpmem_mini_x64.exe");
-    var dumper = File.Exists(winpmemExe) ? new MemoryDumper(SandboxPaths.Out, winpmemExe, Log) : null;
-    Log($"memory capture: {(dumper is null ? "off (WinPmem not mapped)" : "WinPmem full RAM image")}");
+    // Capture a full RAM image at the end of the run when an acquisition tool is mapped; the host runs Volatility on
+    // it. The dumper tries each known WinPmem build (driver-signature policy decides which, if any, loads in WSB).
+    var winpmemDir = Path.Combine(SandboxPaths.Tools, "winpmem");
+    var dumper = new MemoryDumper(SandboxPaths.Out, winpmemDir, Log);
+    Log($"memory capture: {(dumper.IsAvailable ? "full RAM image (WinPmem)" : "off (no acquisition tool mapped)")}");
 
     using var channel = new TcpSandboxChannel(host, SandboxProtocol.DefaultPort);
     await new SwavRuntime(channel, Log, exporter, dumper).RunAsync(samplePaths);

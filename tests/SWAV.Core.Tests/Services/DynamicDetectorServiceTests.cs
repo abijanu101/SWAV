@@ -1,5 +1,6 @@
 using SWAV.Core.Models;
 using SWAV.Core.Network;
+using SWAV.Core.Numerics;
 using SWAV.Core.Services;
 
 namespace SWAV.Core.Tests.Services;
@@ -13,7 +14,7 @@ public sealed class DynamicDetectorServiceTests
     [Fact]
     public void Aggregate_denies_when_folded_scores_cross_the_threshold()
     {
-        var result = DynamicDetectorService.Aggregate(Sample, behavior: 0.8, memory: 0.6, denyThreshold: 0.8);
+        var result = DynamicDetectorService.Aggregate(Sample, RiskScore.BasePrior, behavior: 0.8, memory: 0.6, denyThreshold: 0.8);
 
         Assert.Equal(Verdict.Deny, result.Verdict);
         Assert.Equal(0.8, result.DetectorVerdicts.Single(v => v.Detector == "Behavior").Score);
@@ -23,7 +24,7 @@ public sealed class DynamicDetectorServiceTests
     [Fact]
     public void Aggregate_allows_when_scores_stay_low()
     {
-        var result = DynamicDetectorService.Aggregate(Sample, behavior: 0.1, memory: 0.1, denyThreshold: 0.8);
+        var result = DynamicDetectorService.Aggregate(Sample, RiskScore.BasePrior, behavior: 0.1, memory: 0.1, denyThreshold: 0.8);
 
         Assert.Equal(Verdict.Allow, result.Verdict);
         Assert.True(result.Score < 0.8);
@@ -32,22 +33,37 @@ public sealed class DynamicDetectorServiceTests
     [Fact]
     public void Aggregate_uses_only_the_scores_that_are_present()
     {
-        var behaviorOnly = DynamicDetectorService.Aggregate(Sample, behavior: 0.9, memory: null, denyThreshold: 0.8);
+        var behaviorOnly = DynamicDetectorService.Aggregate(Sample, RiskScore.BasePrior, behavior: 0.9, memory: null, denyThreshold: 0.8);
         Assert.Single(behaviorOnly.DetectorVerdicts);
         Assert.Equal("Behavior", behaviorOnly.DetectorVerdicts[0].Detector);
 
-        var memoryOnly = DynamicDetectorService.Aggregate(Sample, behavior: null, memory: 0.2, denyThreshold: 0.8);
+        var memoryOnly = DynamicDetectorService.Aggregate(Sample, RiskScore.BasePrior, behavior: null, memory: 0.2, denyThreshold: 0.8);
         Assert.Single(memoryOnly.DetectorVerdicts);
         Assert.Equal("Memory", memoryOnly.DetectorVerdicts[0].Detector);
     }
 
     [Fact]
-    public void Aggregate_with_no_scores_leaves_the_base_prior_and_allows()
+    public void Aggregate_with_no_scores_leaves_the_prior_untouched()
     {
-        var result = DynamicDetectorService.Aggregate(Sample, behavior: null, memory: null, denyThreshold: 0.8);
+        // No dynamic evidence ⇒ the score is exactly the static prior it started from (the handoff is lossless).
+        var result = DynamicDetectorService.Aggregate(Sample, prior: 0.42, behavior: null, memory: null, denyThreshold: 0.8);
 
         Assert.Empty(result.DetectorVerdicts);
+        Assert.Equal(0.42, result.Score, precision: 6);
         Assert.Equal(Verdict.Allow, result.Verdict);
+    }
+
+    [Fact]
+    public void Aggregate_starts_from_the_static_prior_so_a_high_prior_can_tip_the_verdict()
+    {
+        // The same weak behaviour signal that stays Allow from the base prior crosses the threshold when the static
+        // stage already handed over a high posterior — the static→dynamic handoff doing its job.
+        var fromBase = DynamicDetectorService.Aggregate(Sample, prior: RiskScore.BasePrior, behavior: 0.6, memory: null, denyThreshold: 0.8);
+        Assert.Equal(Verdict.Allow, fromBase.Verdict);
+
+        var fromHighPrior = DynamicDetectorService.Aggregate(Sample, prior: 0.85, behavior: 0.6, memory: null, denyThreshold: 0.8);
+        Assert.Equal(Verdict.Deny, fromHighPrior.Verdict);
+        Assert.True(fromHighPrior.Score > fromBase.Score);
     }
 
     // ---- ReadTelemetry: liveness + artifact list from the guest's stream (driven over loopback) --------------
